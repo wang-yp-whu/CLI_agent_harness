@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import nullcontext
 from dataclasses import asdict, fields, is_dataclass
 
 from .agent_loop import AgentLoop, AgentRunResult, Model
@@ -14,8 +15,9 @@ from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
 from .fake_model import respond
 from .model_adapter import DeepSeekModel, ModelAdapterError, OpenAICompatibleModel
-from .session_persistence import SessionPersistenceError, load_session, save_session
+from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
+from .session_persistence import SessionPersistenceError, load_session, save_session
 from .tools import ToolRegistry, build_default_tool_registry
 
 
@@ -72,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="从 PATH 恢复会话，并在本次运行后保存更新后的消息。文件不存在时创建新会话。",
     )
     parser.add_argument(
+        "--run-log",
+        metavar="PATH",
+        help="将模型与工具的运行元数据写入新的 JSONL 文件。",
+    )
+    parser.add_argument(
         "--show-config",
         action="store_true",
         help="以 JSON 显示运行配置并退出。",
@@ -124,6 +131,8 @@ def reply_to_user(
     tools: ToolRegistry,
     max_rounds: int,
     model: Model,
+    provider: str = "fake",
+    run_log: JsonlRunLog | None = None,
 ) -> AgentRunResult:
     session.append(UserMessage(prompt))
 
@@ -131,12 +140,13 @@ def reply_to_user(
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
 
+    on_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
     result = AgentLoop(
         model=model,
         tools=tools,
         strategy=strategy,
         max_rounds=max_rounds,
-    ).run(session, on_context=observe_context)
+    ).run(session, on_context=observe_context, on_event=on_event)
     if result.completed:
         assert result.final_message is not None
         print(result.final_message.content, flush=True)
@@ -157,6 +167,8 @@ def chat(
     max_rounds: int,
     model: Model,
     session_path: str | None = None,
+    provider: str = "fake",
+    run_log: JsonlRunLog | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -176,6 +188,8 @@ def chat(
                     tools=tools,
                     max_rounds=max_rounds,
                     model=model,
+                    provider=provider,
+                    run_log=run_log,
                 )
             finally:
                 if session_path is not None:
@@ -213,6 +227,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.run_log is not None and (args.call_tool is not None or args.show_config):
+        parser.error("--run-log 适用于单轮对话和 --chat。")
 
     if args.show_config:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
@@ -262,37 +279,53 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        if args.chat:
-            return chat(
-                session,
-                strategy=strategy,
-                show_context=args.show_context,
-                tools=registry,
-                max_rounds=config.max_rounds,
-                model=model,
+        log_context = (
+            open_run_log(
+                args.run_log,
                 session_path=args.session,
+                warn=lambda message: print(message, file=sys.stderr),
             )
-        prompt = read_prompt(args.prompt)
-        if not prompt:
-            print("错误：输入不能为空。", file=sys.stderr)
-            return 2
-        try:
-            result = reply_to_user(
-                session,
-                prompt,
-                strategy=strategy,
-                show_context=args.show_context,
-                tools=registry,
-                max_rounds=config.max_rounds,
-                model=model,
-            )
-        finally:
-            if args.session is not None:
-                save_session(session, args.session)
-        return 0 if result.completed else 1
+            if args.run_log is not None else nullcontext()
+        )
+        with log_context as run_log:
+            if args.chat:
+                return chat(
+                    session,
+                    strategy=strategy,
+                    show_context=args.show_context,
+                    tools=registry,
+                    max_rounds=config.max_rounds,
+                    model=model,
+                    provider=config.provider,
+                    run_log=run_log,
+                    session_path=args.session,
+                )
+            prompt = read_prompt(args.prompt)
+            if not prompt:
+                print("错误：输入不能为空。", file=sys.stderr)
+                return 2
+            try:
+                result = reply_to_user(
+                    session,
+                    prompt,
+                    strategy=strategy,
+                    show_context=args.show_context,
+                    tools=registry,
+                    max_rounds=config.max_rounds,
+                    model=model,
+                    provider=config.provider,
+                    run_log=run_log,
+                )
+            finally:
+                if args.session is not None:
+                    save_session(session, args.session)
+            return 0 if result.completed else 1
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
         return 130
+    except RunLogError as exc:
+        print(f"运行日志错误：{exc}", file=sys.stderr)
+        return 2
     except ModelAdapterError as exc:
         print(f"模型调用失败：{exc}", file=sys.stderr)
         return 1
