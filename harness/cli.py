@@ -14,6 +14,7 @@ from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
 from .fake_model import respond
 from .model_adapter import DeepSeekModel, ModelAdapterError, OpenAICompatibleModel
+from .session_persistence import SessionPersistenceError, load_session, save_session
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .tools import ToolRegistry, build_default_tool_registry
 
@@ -64,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=8,
         help="每次运行的模型调用轮数上限（默认 %(default)s）。",
+    )
+    parser.add_argument(
+        "--session",
+        metavar="PATH",
+        help="从 PATH 恢复会话，并在本次运行后保存更新后的消息。文件不存在时创建新会话。",
     )
     parser.add_argument(
         "--show-config",
@@ -150,6 +156,7 @@ def chat(
     tools: ToolRegistry,
     max_rounds: int,
     model: Model,
+    session_path: str | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -160,15 +167,19 @@ def chat(
         if not line:
             return 0 if all_turns_completed else 1
         if prompt := line.strip():
-            result = reply_to_user(
-                session,
-                prompt,
-                strategy=strategy,
-                show_context=show_context,
-                tools=tools,
-                max_rounds=max_rounds,
-                model=model,
-            )
+            try:
+                result = reply_to_user(
+                    session,
+                    prompt,
+                    strategy=strategy,
+                    show_context=show_context,
+                    tools=tools,
+                    max_rounds=max_rounds,
+                    model=model,
+                )
+            finally:
+                if session_path is not None:
+                    save_session(session, session_path)
             all_turns_completed = all_turns_completed and result.completed
 
 
@@ -207,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
         return 0
 
+    if args.session is not None and args.call_tool is not None:
+        parser.error("--session 不能与 --call-tool 一起使用。")
+
     if args.tool_args is not None and args.call_tool is None:
         parser.error("--tool-args 只能与 --call-tool 一起使用。")
 
@@ -241,7 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         model = respond
 
-    session = Session()
+    try:
+        session = load_session(args.session) if args.session is not None else Session()
+    except SessionPersistenceError as exc:
+        print(f"会话加载失败：{exc}", file=sys.stderr)
+        return 2
+
     try:
         if args.chat:
             return chat(
@@ -251,20 +270,25 @@ def main(argv: list[str] | None = None) -> int:
                 tools=registry,
                 max_rounds=config.max_rounds,
                 model=model,
+                session_path=args.session,
             )
         prompt = read_prompt(args.prompt)
         if not prompt:
             print("错误：输入不能为空。", file=sys.stderr)
             return 2
-        result = reply_to_user(
-            session,
-            prompt,
-            strategy=strategy,
-            show_context=args.show_context,
-            tools=registry,
-            max_rounds=config.max_rounds,
-            model=model,
-        )
+        try:
+            result = reply_to_user(
+                session,
+                prompt,
+                strategy=strategy,
+                show_context=args.show_context,
+                tools=registry,
+                max_rounds=config.max_rounds,
+                model=model,
+            )
+        finally:
+            if args.session is not None:
+                save_session(session, args.session)
         return 0 if result.completed else 1
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
@@ -272,8 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     except ModelAdapterError as exc:
         print(f"模型调用失败：{exc}", file=sys.stderr)
         return 1
-    except (OSError, UnicodeError) as exc:
-        print(f"错误：标准输入或输出读写失败（{exc}）。", file=sys.stderr)
+    except (OSError, UnicodeError, SessionPersistenceError) as exc:
+        print(f"错误：标准输入或输出或会话文件读写失败（{exc}）。", file=sys.stderr)
         return 1
 
     return 0
