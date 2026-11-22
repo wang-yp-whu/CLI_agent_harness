@@ -6,10 +6,11 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, fields, is_dataclass
 
-from .agent_loop import AgentLoop, AgentRunResult, Model
+from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
@@ -100,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="每次调用模型前，将含对话内容的上下文以单行 JSON 写入标准错误。",
     )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="实时输出文本增量，并将工具进度写入标准错误。",
+    )
     return parser
 
 
@@ -122,6 +128,30 @@ def _context_json_fields(value: object) -> dict[str, object]:
     return values
 
 
+def _stream_to_stdout(model: Model) -> Model:
+    """Render each model reply as it arrives while returning it to the loop."""
+    def respond_with_output(context: ModelContext) -> AssistantMessage:
+        last_text = ""
+
+        def write(text: str) -> None:
+            nonlocal last_text
+            if text:
+                print(text, end="", flush=True)
+                last_text = text
+
+        try:
+            if isinstance(model, OpenAICompatibleModel):
+                return model.stream(context, write)
+            reply = model(context)
+            write(reply.content)
+            return reply
+        finally:
+            if last_text and not last_text.endswith("\n"):
+                print(flush=True)
+
+    return respond_with_output
+
+
 def reply_to_user(
     session: Session,
     prompt: str,
@@ -133,6 +163,7 @@ def reply_to_user(
     model: Model,
     provider: str = "fake",
     run_log: JsonlRunLog | None = None,
+    stream: bool = False,
 ) -> AgentRunResult:
     session.append(UserMessage(prompt))
 
@@ -140,17 +171,32 @@ def reply_to_user(
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
 
-    on_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
+    log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
+
+    def observe_event(event: str, fields: RunFields) -> None:
+        if log_event is not None:
+            log_event(event, fields)
+        if stream and event in {"tool_start", "tool_end"}:
+            name = fields["tool"] or "未知工具"
+            status = "执行中" if event == "tool_start" else {
+                "ok": "完成", "error": "失败", "cancelled": "已取消",
+            }[fields["status"]]
+            print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
+
     result = AgentLoop(
-        model=model,
+        model=_stream_to_stdout(model) if stream else model,
         tools=tools,
         strategy=strategy,
         max_rounds=max_rounds,
-    ).run(session, on_context=observe_context, on_event=on_event)
-    if result.completed:
+    ).run(
+        session,
+        on_context=observe_context,
+        on_event=observe_event if stream or log_event is not None else None,
+    )
+    if result.completed and not stream:
         assert result.final_message is not None
         print(result.final_message.content, flush=True)
-    else:
+    elif not result.completed:
         print(
             f"未完成：达到 --max-rounds={max_rounds}，工具已执行但尚未生成最终答复。",
             file=sys.stderr,
@@ -169,6 +215,7 @@ def chat(
     session_path: str | None = None,
     provider: str = "fake",
     run_log: JsonlRunLog | None = None,
+    stream: bool = False,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -190,6 +237,7 @@ def chat(
                     model=model,
                     provider=provider,
                     run_log=run_log,
+                    stream=stream,
                 )
             finally:
                 if session_path is not None:
@@ -230,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.run_log is not None and (args.call_tool is not None or args.show_config):
         parser.error("--run-log 适用于单轮对话和 --chat。")
+
+    if args.stream and (args.call_tool is not None or args.show_config):
+        parser.error("--stream 适用于单轮对话和 --chat。")
 
     if args.show_config:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
@@ -298,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=model,
                     provider=config.provider,
                     run_log=run_log,
+                    stream=args.stream,
                     session_path=args.session,
                 )
             prompt = read_prompt(args.prompt)
@@ -315,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=model,
                     provider=config.provider,
                     run_log=run_log,
+                    stream=args.stream,
                 )
             finally:
                 if args.session is not None:

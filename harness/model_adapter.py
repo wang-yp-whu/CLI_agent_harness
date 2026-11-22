@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from http.client import HTTPException
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from http.client import HTTPException, HTTPResponse
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from .chat_stream import ChatStreamError, read_chat_stream
 from .config import DEEPSEEK_BASE_URL, validate_base_url
 from .context import HistorySummary, ModelContext
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
@@ -36,7 +39,8 @@ class OpenAICompatibleModel:
         self.timeout = timeout
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
-        body = self._read_response(self._build_request(context))
+        with self._open_response(self._build_request(context)) as response:
+            body = response.read()
         try:
             response_data = json.loads(
                 body.decode("utf-8"),
@@ -46,25 +50,39 @@ class OpenAICompatibleModel:
             raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from exc
         return self.parse_response(response_data)
 
-    def _build_request(self, context: ModelContext) -> Request:
+    def stream(self, context: ModelContext, on_text: Callable[[str], None]) -> AssistantMessage:
+        """Emit text deltas while building one assistant message for the loop."""
+        with self._open_response(self._build_request(context, stream=True)) as response:
+            try:
+                message = read_chat_stream(response, on_text)
+            except ChatStreamError as exc:
+                raise ModelAdapterError(str(exc)) from None
+        return self._parse_message(message)
+
+    def _build_request(self, context: ModelContext, *, stream: bool = False) -> Request:
         payload = self.build_payload(context, model=self.model)
+        payload["stream"] = stream
         return Request(
             self._endpoint_url(),
             data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream" if stream else "application/json",
+            },
             method="POST",
         )
 
-    def _read_response(self, request: Request) -> bytes:
+    @contextmanager
+    def _open_response(self, request: Request) -> Iterator[HTTPResponse]:
         try:
             with urlopen(request, timeout=self.timeout) as response:
-                return response.read()
+                yield response
         except HTTPError as exc:
             with exc:
                 detail = _response_excerpt(exc.read())
             suffix = f"：{detail}" if detail else "。"
             raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except (OSError, HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
             raise ModelAdapterError(f"无法连接模型服务：{reason}") from exc
 
@@ -150,7 +168,10 @@ class OpenAICompatibleModel:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ModelAdapterError("模型响应缺少 choices[0].message。")
+        return cls._parse_message(message)
 
+    @classmethod
+    def _parse_message(cls, message: dict[str, Any]) -> AssistantMessage:
         content = message.get("content")
         if content is None:
             content = ""
@@ -218,15 +239,16 @@ class DeepSeekModel(OpenAICompatibleModel):
         payload["thinking"] = {"type": "disabled"}
         return payload
 
-    def _build_request(self, context: ModelContext) -> Request:
-        request = super()._build_request(context)
+    def _build_request(self, context: ModelContext, *, stream: bool = False) -> Request:
+        request = super()._build_request(context, stream=stream)
         request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         return request
 
-    def _read_response(self, request: Request) -> bytes:
+    @contextmanager
+    def _open_response(self, request: Request) -> Iterator[HTTPResponse]:
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
-                return response.read()
+                yield response
         except HTTPError as exc:
             exc.close()
             hints = {
