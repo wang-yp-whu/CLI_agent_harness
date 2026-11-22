@@ -1,6 +1,7 @@
 """Provider-independent context types and extension points."""
 
-from dataclasses import dataclass, replace
+import json
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Protocol
 
 from .session import AssistantMessage, Message, ToolResultMessage, UserMessage
@@ -101,3 +102,21 @@ def clip_text(content: str, limit: int) -> str:
     head = (remaining + 1) // 2
     tail = remaining // 2
     return content[:head] + TRUNCATION_MARKER + content[len(content) - tail:]
+
+
+def context_json_fields(value: object) -> dict[str, object]:
+    """Serialize model-facing dataclasses, including each message's role."""
+    if not is_dataclass(value) or isinstance(value, type):
+        raise TypeError(f"无法序列化上下文字段：{type(value).__name__}")
+    values = {field.name: getattr(value, field.name) for field in fields(value)}
+    if isinstance(value, (UserMessage, AssistantMessage, ToolResultMessage)):
+        return {"role": value.role, **values}
+    return values
+
+
+def context_input_json(value: object) -> bytes:
+    """Encode the provider-independent input, excluding the strategy display label."""
+    if isinstance(value, ModelContext):
+        value = context_json_fields(value)
+        del value["strategy"]
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=context_json_fields).encode("utf-8")

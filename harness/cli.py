@@ -8,14 +8,21 @@ import os
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict
 
 from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
-from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
-from .context_strategies import context_strategies
+from .context import (
+    DEFAULT_CONTEXT_STRATEGY, ContextStrategy, HistorySummarizer, ModelContext,
+    context_input_json, context_json_fields,
+)
+from .context_strategies import (
+    DEFAULT_CONTEXT_BUDGET, BudgetHistoryStrategy, ContextBudgetError,
+    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies,
+)
 from .fake_model import respond
-from .model_adapter import DeepSeekModel, ModelAdapterError, OpenAICompatibleModel
+from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
+from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, save_session
@@ -46,6 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--chat",
         action="store_true",
         help="开启多轮会话。交互时按 Ctrl+D 结束，也可逐行从标准输入读取。",
+    )
+    input_mode.add_argument(
+        "--compare-context",
+        metavar="PROMPT",
+        help="用同一会话和输入对比所有上下文策略，以 JSON 输出。",
     )
     parser.add_argument(
         "--provider",
@@ -97,9 +109,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="选择上下文组装策略（默认 %(default)s）。",
     )
     parser.add_argument(
+        "--context-budget",
+        type=int,
+        metavar="BYTES",
+        help=f"budget 策略的输入 JSON 字节上限（默认 {DEFAULT_CONTEXT_BUDGET}）。",
+    )
+    parser.add_argument(
+        "--summary-model",
+        type=str.strip,
+        metavar="NAME",
+        help="使用指定的本地模型生成旧历史摘要。",
+    )
+    parser.add_argument(
+        "--summary-base-url",
+        metavar="URL",
+        help=f"本地摘要服务地址（默认 {DEFAULT_MODEL_BASE_URL}）。",
+    )
+    parser.add_argument(
         "--show-context",
         action="store_true",
-        help="每次调用模型前，将含对话内容的上下文以单行 JSON 写入标准错误。",
+        help="对话时将上下文写入标准错误。对比模式下在 JSON 报告中包含完整上下文。",
     )
     parser.add_argument(
         "--stream",
@@ -119,13 +148,49 @@ def read_prompt(prompt: str | None) -> str:
     return sys.stdin.readline().strip()
 
 
-def _context_json_fields(value: object) -> dict[str, object]:
-    if not is_dataclass(value) or isinstance(value, type):
-        raise TypeError(f"无法序列化上下文字段：{type(value).__name__}")
-    values = {field.name: getattr(value, field.name) for field in fields(value)}
-    if isinstance(value, (UserMessage, AssistantMessage, ToolResultMessage)):
-        return {"role": value.role, **values}
-    return values
+def _select_strategy(name: str, max_bytes: int, summarizer: HistorySummarizer) -> ContextStrategy:
+    if name == "budget":
+        return BudgetHistoryStrategy(summarizer, max_bytes=max_bytes)
+    if name == DEFAULT_CONTEXT_STRATEGY:
+        return RecentTurnsStrategy(summarizer)
+    return context_strategies.create(name)
+
+
+def _compare_contexts(
+    session: Session,
+    prompt: str,
+    *,
+    tools: ToolRegistry,
+    max_bytes: int,
+    summarizer: HistorySummarizer,
+    include_context: bool,
+) -> None:
+    messages = (*session.messages, UserMessage(prompt))
+    prior_turns = sum(isinstance(message, UserMessage) for message in session.messages)
+    reports = []
+    for name in context_strategies.names:
+        strategy = _select_strategy(name, max_bytes, summarizer)
+        row: dict[str, object] = {"strategy": name}
+        try:
+            context = strategy.assemble(messages, tools=tools.definitions)
+        except ContextBudgetError as exc:
+            row.update(error=str(exc), minimum_bytes=exc.required)
+        else:
+            retained = len(context.recent_turns)
+            omitted = context.history_summary.omitted_turns if context.history_summary else prior_turns - retained
+            row.update(
+                input_bytes=len(context_input_json(context)),
+                retained_turns=retained,
+                summarized_turns=prior_turns - retained - omitted,
+                omitted_turns=omitted,
+            )
+            if include_context:
+                row["context"] = context
+        reports.append(row)
+    print(json.dumps(
+        {"measurement": "context_json_utf8_bytes", "budget_bytes": max_bytes, "strategies": reports},
+        ensure_ascii=False, indent=2, default=context_json_fields,
+    ))
 
 
 def _stream_to_stdout(model: Model) -> Model:
@@ -169,7 +234,7 @@ def reply_to_user(
 
     def observe_context(context: ModelContext, _round_number: int) -> None:
         if show_context:
-            print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
+            print(json.dumps(context, ensure_ascii=False, default=context_json_fields), file=sys.stderr)
 
     log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
 
@@ -276,14 +341,42 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    if args.run_log is not None and (args.call_tool is not None or args.show_config):
+    comparing = args.compare_context is not None
+    if comparing and (args.show_config or not args.compare_context.strip()):
+        parser.error("--compare-context 需要非空输入，且不能与 --show-config 一起使用。")
+    if args.context_budget is not None and (
+        args.context_budget < 1 or (not comparing and config.context_strategy != "budget")
+    ):
+        parser.error("--context-budget 必须是正整数，适用于 budget 策略或 --compare-context。")
+    if args.summary_base_url is not None and args.summary_model is None:
+        parser.error("--summary-base-url 需要 --summary-model。")
+    if args.summary_model is not None and (
+        args.call_tool is not None or (not comparing and config.context_strategy == "full")
+    ):
+        parser.error("--summary-model 适用于会生成摘要的策略或 --compare-context。")
+
+    if args.run_log is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--run-log 适用于单轮对话和 --chat。")
 
-    if args.stream and (args.call_tool is not None or args.show_config):
+    if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
 
+    max_bytes = args.context_budget if args.context_budget is not None else DEFAULT_CONTEXT_BUDGET
+    summarizer: HistorySummarizer = ExtractiveHistorySummarizer()
+    if args.summary_model is not None:
+        summary_url = args.summary_base_url if args.summary_base_url is not None else DEFAULT_MODEL_BASE_URL
+        try:
+            summarizer = ModelHistorySummarizer(LocalSummaryModel(model=args.summary_model, base_url=summary_url))
+        except ValueError as exc:
+            parser.error(str(exc))
+
     if args.show_config:
-        print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
+        shown = asdict(config)
+        if config.context_strategy == "budget":
+            shown["context_budget"] = max_bytes
+        if args.summary_model is not None:
+            shown.update(summary_model=args.summary_model, summary_base_url=summary_url)
+        print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
 
     if args.session is not None and args.call_tool is not None:
@@ -308,10 +401,26 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     try:
-        strategy = context_strategies.create(config.context_strategy)
-    except ValueError as exc:
-        parser.error(str(exc))
+        session = load_session(args.session) if args.session is not None else Session()
+    except SessionPersistenceError as exc:
+        print(f"会话加载失败：{exc}", file=sys.stderr)
+        return 2
 
+    if comparing:
+        try:
+            _compare_contexts(
+                session, args.compare_context.strip(), tools=registry, max_bytes=max_bytes,
+                summarizer=summarizer, include_context=args.show_context,
+            )
+        except KeyboardInterrupt:
+            print("\n已取消。", file=sys.stderr)
+            return 130
+        except (HistorySummaryError, ModelAdapterError) as exc:
+            print(f"上下文对比失败：{exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
     model: Model
     if config.provider == "deepseek":
         try:
@@ -322,12 +431,6 @@ def main(argv: list[str] | None = None) -> int:
         model = OpenAICompatibleModel(model=config.model, base_url=config.base_url)
     else:
         model = respond
-
-    try:
-        session = load_session(args.session) if args.session is not None else Session()
-    except SessionPersistenceError as exc:
-        print(f"会话加载失败：{exc}", file=sys.stderr)
-        return 2
 
     try:
         log_context = (
@@ -379,6 +482,9 @@ def main(argv: list[str] | None = None) -> int:
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
+    except (ContextBudgetError, HistorySummaryError) as exc:
+        print(f"上下文组装失败：{exc}", file=sys.stderr)
+        return 1
     except ModelAdapterError as exc:
         print(f"模型调用失败：{exc}", file=sys.stderr)
         return 1
