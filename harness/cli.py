@@ -7,11 +7,12 @@ import json
 import sys
 from dataclasses import asdict, fields, is_dataclass
 
-from .agent_loop import AgentLoop, AgentRunResult
-from .config import RuntimeConfig
+from .agent_loop import AgentLoop, AgentRunResult, Model
+from .config import DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
 from .fake_model import respond
+from .model_adapter import ModelAdapterError, OpenAICompatibleModel
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .tools import ToolRegistry, build_default_tool_registry
 
@@ -41,8 +42,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="开启多轮会话。交互时按 Ctrl+D 结束，也可逐行从标准输入读取。",
     )
-    parser.add_argument("--model", type=str.strip, help="本地模型名称。")
-    parser.add_argument("--base-url", help="本地模型服务地址，例如 http://localhost:8000/v1。")
+    parser.add_argument(
+        "--provider",
+        choices=("fake", "openai-compatible"),
+        default="fake",
+        help="模型后端（默认 fake；本地兼容服务使用 openai-compatible）。",
+    )
+    parser.add_argument("--model", type=str.strip, help="本地模型名称（与 openai-compatible 一起使用）。")
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help=f"兼容服务基地址（默认 {DEFAULT_MODEL_BASE_URL}）。",
+    )
     parser.add_argument(
         "--max-rounds",
         type=int,
@@ -101,6 +112,7 @@ def reply_to_user(
     show_context: bool,
     tools: ToolRegistry,
     max_rounds: int,
+    model: Model,
 ) -> AgentRunResult:
     session.append(UserMessage(prompt))
 
@@ -109,7 +121,7 @@ def reply_to_user(
             print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
 
     result = AgentLoop(
-        model=respond,
+        model=model,
         tools=tools,
         strategy=strategy,
         max_rounds=max_rounds,
@@ -132,6 +144,7 @@ def chat(
     show_context: bool,
     tools: ToolRegistry,
     max_rounds: int,
+    model: Model,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -149,6 +162,7 @@ def chat(
                 show_context=show_context,
                 tools=tools,
                 max_rounds=max_rounds,
+                model=model,
             )
             all_turns_completed = all_turns_completed and result.completed
 
@@ -179,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
             max_rounds=args.max_rounds,
             context_strategy=args.context_strategy,
+            provider=args.provider,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -210,6 +225,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    model: Model = (
+        respond
+        if config.provider == "fake"
+        else OpenAICompatibleModel(model=config.model, base_url=config.base_url)
+    )
+
     session = Session()
     try:
         if args.chat:
@@ -219,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 show_context=args.show_context,
                 tools=registry,
                 max_rounds=config.max_rounds,
+                model=model,
             )
         prompt = read_prompt(args.prompt)
         if not prompt:
@@ -231,11 +253,15 @@ def main(argv: list[str] | None = None) -> int:
             show_context=args.show_context,
             tools=registry,
             max_rounds=config.max_rounds,
+            model=model,
         )
         return 0 if result.completed else 1
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
         return 130
+    except ModelAdapterError as exc:
+        print(f"模型调用失败：{exc}", file=sys.stderr)
+        return 1
     except (OSError, UnicodeError) as exc:
         print(f"错误：标准输入或输出读写失败（{exc}）。", file=sys.stderr)
         return 1
