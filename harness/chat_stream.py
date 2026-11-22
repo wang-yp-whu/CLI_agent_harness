@@ -1,0 +1,134 @@
+"""Decode an OpenAI-compatible chat completion sent as server-sent events."""
+
+import json
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+
+class ChatStreamError(ValueError):
+    """The server did not send a complete, supported chat stream."""
+
+
+@dataclass
+class _ToolDelta:
+    id: str = ""
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
+
+    def merge(self, delta: dict[str, Any]) -> None:
+        call_type = delta.get("type")
+        if call_type is not None and call_type != "function":
+            raise ChatStreamError("流式响应的工具类型必须是 function。")
+        self.id = _merge_metadata(self.id, delta.get("id"), "id")
+
+        function = delta.get("function")
+        if function is None:
+            return
+        if not isinstance(function, dict):
+            raise ChatStreamError("流式响应的工具 function 必须是 JSON object。")
+        self.name = _merge_metadata(self.name, function.get("name"), "name")
+        arguments = function.get("arguments")
+        if arguments is not None:
+            if not isinstance(arguments, str):
+                raise ChatStreamError("流式响应的工具 arguments 分片必须是字符串。")
+            self.arguments.append(arguments)
+
+    def build(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "function": {"name": self.name, "arguments": "".join(self.arguments)},
+        }
+
+
+def _merge_metadata(current: str, value: object, key: str) -> str:
+    if value is None or value == "":
+        return current
+    if not isinstance(value, str) or (current and value != current):
+        raise ChatStreamError(f"流式响应的工具 {key} 不一致或格式无效。")
+    return value
+
+
+def _event_data(lines: Iterable[bytes]) -> Iterator[bytes]:
+    parts: list[bytes] = []
+    for line in lines:
+        line = line.rstrip(b"\r\n")
+        if not line:
+            if parts:
+                yield b"\n".join(parts)
+                parts.clear()
+            continue
+        key, _, value = line.partition(b":")
+        if key == b"data":
+            parts.append(value.removeprefix(b" "))
+
+
+def read_chat_stream(
+    lines: Iterable[bytes],
+    on_text: Callable[[str], None],
+) -> dict[str, Any]:
+    """Emit text deltas; expose a complete message only after a successful end."""
+    content: list[str] = []
+    calls: dict[int, _ToolDelta] = {}
+    finished = False
+
+    for data in _event_data(lines):
+        if data == b"[DONE]":
+            if not finished:
+                break
+            if len({call.id for call in calls.values()}) != len(calls):
+                raise ChatStreamError("流式响应包含重复的工具调用 ID。")
+            return {
+                "content": "".join(content),
+                "tool_calls": [calls[index].build() for index in sorted(calls)],
+            }
+
+        try:
+            chunk = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ChatStreamError("流式响应的 data 不是有效的 UTF-8 JSON。") from exc
+        if not isinstance(chunk, dict):
+            raise ChatStreamError("流式响应的 data 必须是 JSON object。")
+        if chunk.get("error") is not None:
+            raise ChatStreamError("模型服务返回了流式错误事件。")
+        choices = chunk.get("choices")
+        if choices == []:  # Usage-only event.
+            continue
+        if finished or not isinstance(choices, list) or len(choices) != 1:
+            raise ChatStreamError("流式响应的 choices 无效。")
+        choice = choices[0]
+        if not isinstance(choice, dict) or not isinstance(delta := choice.get("delta"), dict):
+            raise ChatStreamError("流式响应缺少有效的 delta。")
+
+        text = delta.get("content")
+        if text is not None:
+            if not isinstance(text, str):
+                raise ChatStreamError("流式响应的 content 必须是字符串或 null。")
+            if text:
+                content.append(text)
+                on_text(text)
+        tool_deltas = delta.get("tool_calls")
+        if tool_deltas is not None:
+            _merge_tool_deltas(calls, tool_deltas)
+
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            if reason not in ("stop", "tool_calls"):
+                raise ChatStreamError("模型未完整生成流式回复。")
+            if reason == "tool_calls" and not calls:
+                raise ChatStreamError("流式响应未包含工具调用。")
+            finished = True
+
+    raise ChatStreamError("流式响应提前结束，缺少完整的结束事件。")
+
+
+def _merge_tool_deltas(calls: dict[int, _ToolDelta], deltas: object) -> None:
+    if not isinstance(deltas, list):
+        raise ChatStreamError("流式响应的 tool_calls 必须是数组。")
+    for delta in deltas:
+        if not isinstance(delta, dict):
+            raise ChatStreamError("流式响应的工具调用分片必须是 JSON object。")
+        index = delta.get("index")
+        if type(index) is not int or index < 0:
+            raise ChatStreamError("流式响应的工具调用 index 必须是非负整数。")
+        calls.setdefault(index, _ToolDelta()).merge(delta)
