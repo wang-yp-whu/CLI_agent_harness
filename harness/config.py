@@ -7,6 +7,8 @@ from .context import DEFAULT_CONTEXT_STRATEGY
 
 
 DEFAULT_MODEL_BASE_URL = "http://localhost:11434/v1"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 
 
 @dataclass(frozen=True)
@@ -18,19 +20,25 @@ class RuntimeConfig:
     provider: str = "fake"
 
     def __post_init__(self) -> None:
-        if self.provider not in {"fake", "openai-compatible"}:
-            raise ValueError("--provider 必须是 fake 或 openai-compatible。")
+        if self.provider not in {"fake", "openai-compatible", "deepseek"}:
+            raise ValueError("--provider 必须是 fake、openai-compatible 或 deepseek。")
         if self.model is not None and not self.model.strip():
             raise ValueError("--model 不能为空。")
         if self.base_url is not None:
             validate_base_url(self.base_url)
-        if self.provider == "openai-compatible":
+        if self.provider == "deepseek":
+            if self.base_url is not None:
+                raise ValueError("--provider deepseek 使用官方端点，不能指定 --base-url。")
+            object.__setattr__(self, "base_url", DEEPSEEK_BASE_URL)
+            if self.model is None:
+                object.__setattr__(self, "model", DEFAULT_DEEPSEEK_MODEL)
+        elif self.provider == "openai-compatible":
             if self.model is None:
                 raise ValueError("--provider openai-compatible 需要 --model。")
             if self.base_url is None:
                 object.__setattr__(self, "base_url", DEFAULT_MODEL_BASE_URL)
         elif self.model is not None or self.base_url is not None:
-            raise ValueError("指定 --model 或 --base-url 时，还需要 --provider openai-compatible。")
+            raise ValueError("指定 --model 或 --base-url 时，还需要 --provider openai-compatible 或 deepseek。")
         if self.max_rounds < 1:
             raise ValueError("--max-rounds 必须是正整数。")
         if not self.context_strategy.strip():

@@ -157,7 +157,7 @@ class ToolRegistry:
 
 
 def build_default_tool_registry() -> ToolRegistry:
-    """Register the side-effect-free add tool used in the tool-execution experiment."""
+    """Register side-effect-free tools that operate only on their arguments."""
     registry = ToolRegistry()
     registry.register(
         ToolDefinition(
@@ -175,4 +175,61 @@ def build_default_tool_registry() -> ToolRegistry:
         ),
         lambda arguments: arguments["a"] + arguments["b"],
     )
+    registry.register(
+        ToolDefinition(
+            name="text_stats",
+            description="统计文本的 Unicode 码点数、按空白分隔的词段数和行数。",
+            parameters={
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "要统计的文本"}},
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        ),
+        _text_stats,
+    )
+    registry.register(
+        ToolDefinition(
+            name="sort_numbers",
+            description="排序数字数组，可选降序和去重。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "values": {"type": "array", "items": {"type": "number"}},
+                    "options": {
+                        "type": "object",
+                        "properties": {
+                            "order": {
+                                "type": "string",
+                                "enum": ["asc", "desc"],
+                                "description": "排序方向，默认 asc（升序）。",
+                            },
+                            "unique": {"type": "boolean", "description": "是否去重，默认 false。"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["values"],
+                "additionalProperties": False,
+            },
+        ),
+        _sort_numbers,
+    )
     return registry
+
+
+def _text_stats(arguments: dict[str, JSONValue]) -> JSONValue:
+    text = arguments["text"]
+    return {
+        "characters": len(text),
+        "words": len(text.split()),
+        "lines": len(text.splitlines()),
+    }
+
+
+def _sort_numbers(arguments: dict[str, JSONValue]) -> JSONValue:
+    values = arguments["values"]
+    options = arguments.get("options", {})
+    if options.get("unique", False):
+        values = list(dict.fromkeys(values))
+    return sorted(values, reverse=options.get("order", "asc") == "desc")

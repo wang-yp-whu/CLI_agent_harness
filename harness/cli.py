@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict, fields, is_dataclass
 
 from .agent_loop import AgentLoop, AgentRunResult, Model
-from .config import DEFAULT_MODEL_BASE_URL, RuntimeConfig
+from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
 from .fake_model import respond
-from .model_adapter import ModelAdapterError, OpenAICompatibleModel
+from .model_adapter import DeepSeekModel, ModelAdapterError, OpenAICompatibleModel
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .tools import ToolRegistry, build_default_tool_registry
 
@@ -35,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     input_mode.add_argument(
         "--call-tool",
         metavar="NAME",
-        help="直接执行一个已注册工具（本实验内置 add）。",
+        help="直接执行一个内置工具（add、text_stats、sort_numbers）。",
     )
     input_mode.add_argument(
         "--chat",
@@ -44,15 +45,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=("fake", "openai-compatible"),
+        choices=("fake", "openai-compatible", "deepseek"),
         default="fake",
-        help="模型后端（默认 fake；本地兼容服务使用 openai-compatible）。",
+        help="模型后端（默认 fake；本地兼容服务使用 openai-compatible；云端使用 deepseek）。",
     )
-    parser.add_argument("--model", type=str.strip, help="本地模型名称（与 openai-compatible 一起使用）。")
+    parser.add_argument(
+        "--model",
+        type=str.strip,
+        help=f"模型名称（openai-compatible 必填；deepseek 默认使用 {DEFAULT_DEEPSEEK_MODEL}）。",
+    )
     parser.add_argument(
         "--base-url",
         default=None,
-        help=f"兼容服务基地址（默认 {DEFAULT_MODEL_BASE_URL}）。",
+        help=f"openai-compatible 服务基地址（默认 {DEFAULT_MODEL_BASE_URL}）。",
     )
     parser.add_argument(
         "--max-rounds",
@@ -225,11 +230,16 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    model: Model = (
-        respond
-        if config.provider == "fake"
-        else OpenAICompatibleModel(model=config.model, base_url=config.base_url)
-    )
+    model: Model
+    if config.provider == "deepseek":
+        try:
+            model = DeepSeekModel(model=config.model, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip())
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif config.provider == "openai-compatible":
+        model = OpenAICompatibleModel(model=config.model, base_url=config.base_url)
+    else:
+        model = respond
 
     session = Session()
     try:

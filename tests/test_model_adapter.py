@@ -161,7 +161,6 @@ class OpenAICompatibleModelTests(unittest.TestCase):
             RuntimeConfig("qwen", None, 8)
 
     def test_cli_sends_tool_call_and_result_through_openai_compatible_protocol(self) -> None:
-        received: list[dict] = []
         responses = [
             {
                 "choices": [{
@@ -178,10 +177,108 @@ class OpenAICompatibleModelTests(unittest.TestCase):
             {"choices": [{"message": {"content": "模型得到 5。", "tool_calls": []}}]},
         ]
 
+        completed, received = self._run_mock_cli(responses, "请用工具计算 2+3")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, "模型得到 5。\n")
+        self.assertEqual(len(received), 2)
+        self.assertEqual(received[0]["model"], "mock-model")
+        self.assertEqual(received[0]["messages"][-1]["content"], "请用工具计算 2+3")
+        self.assertEqual(received[0]["tools"][0]["function"]["name"], "add")
+        self.assertEqual(received[1]["messages"][-1]["tool_call_id"], "mock-call-1")
+        self.assertEqual(received[1]["messages"][-1]["content"], "5")
+
+    def test_cli_round_trips_multiple_tools_with_complex_arguments_and_error(self) -> None:
+        text_arguments = {"text": '你好 "朋友"\n🙂'}
+        sort_arguments = {"values": [3, 1.5, 3, -2], "options": {"order": "desc", "unique": True}}
+        invalid_arguments = {"values": [1, "2"]}
+        calls = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }
+            for call_id, name, arguments in (
+                ("text-1", "text_stats", text_arguments),
+                ("sort-1", "sort_numbers", sort_arguments),
+                ("bad-1", "sort_numbers", invalid_arguments),
+            )
+        ]
+        responses = [
+            {"choices": [{"message": {"content": None, "tool_calls": calls}}]},
+            {"choices": [{"message": {"content": "两个结果，另有一个参数错误。"}}]},
+            {"choices": [{"message": {"content": "已经收到排序结果。"}}]},
+        ]
+        completed, received = self._run_mock_cli(
+            responses, "--chat", stdin="请调用两个工具。\n刚才有排序结果吗？\n"
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, "两个结果，另有一个参数错误。\n已经收到排序结果。\n")
+        self.assertEqual(len(received), 3)
+        tools = {entry["function"]["name"]: entry for entry in received[0]["tools"]}
+        self.assertEqual(set(tools), {"add", "text_stats", "sort_numbers"})
+        self.assertTrue(all(entry["type"] == "function" for entry in tools.values()))
+        self.assertEqual(tools["text_stats"]["function"]["parameters"]["properties"]["text"]["type"], "string")
+        sort_parameters = tools["sort_numbers"]["function"]["parameters"]
+        self.assertEqual(sort_parameters["required"], ["values"])
+        self.assertEqual(sort_parameters["properties"]["values"], {"type": "array", "items": {"type": "number"}})
+        options = sort_parameters["properties"]["options"]
+        self.assertEqual(options["type"], "object")
+        self.assertEqual(options["properties"]["order"]["enum"], ["asc", "desc"])
+        self.assertEqual(options["properties"]["unique"]["type"], "boolean")
+
+        first_messages = received[0]["messages"]
+        messages = received[1]["messages"]
+        self.assertEqual(messages[:2], first_messages)
+        self.assertEqual(messages[2]["role"], "assistant")
+        replayed_calls = messages[2]["tool_calls"]
+        self.assertEqual(
+            [(call["id"], call["type"], call["function"]["name"]) for call in replayed_calls],
+            [("text-1", "function", "text_stats"), ("sort-1", "function", "sort_numbers"),
+             ("bad-1", "function", "sort_numbers")],
+        )
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in replayed_calls],
+            [text_arguments, sort_arguments, invalid_arguments],
+        )
+        results = messages[3:]
+        self.assertEqual(
+            [(result["role"], result["tool_call_id"]) for result in results],
+            [("tool", "text-1"), ("tool", "sort-1"), ("tool", "bad-1")],
+        )
+        self.assertEqual(json.loads(results[0]["content"]), {"characters": 9, "words": 3, "lines": 2})
+        self.assertEqual(json.loads(results[1]["content"]), [3, 1.5, -2])
+        self.assertTrue(results[2]["content"].startswith("工具执行错误："))
+        self.assertIn("必须是 number", results[2]["content"])
+        self.assertEqual(received[2]["messages"], messages + [
+            {"role": "assistant", "content": "两个结果，另有一个参数错误。"},
+            {"role": "user", "content": "刚才有排序结果吗？"},
+        ])
+
+    def test_cli_reports_malformed_tool_json_at_the_adapter_boundary(self) -> None:
+        response = {"choices": [{"message": {"tool_calls": [{
+            "id": "bad-json",
+            "type": "function",
+            "function": {"name": "text_stats", "arguments": '{"text":'},
+        }]}}]}
+        completed, received = self._run_mock_cli([response], "请统计文本")
+
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("function.arguments 不是有效 JSON", completed.stderr)
+        self.assertEqual(len(received), 1)
+
+    @staticmethod
+    def _run_mock_cli(responses, *cli_arguments, stdin=None):
+        received = []
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 received.append(json.loads(self.rfile.read(length)))
+                if len(received) > len(responses):
+                    self.send_error(500, "Unexpected additional request")
+                    return
                 response = json.dumps(responses[len(received) - 1]).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -202,7 +299,7 @@ class OpenAICompatibleModelTests(unittest.TestCase):
                     sys.executable,
                     "-m",
                     "harness",
-                    "请用工具计算 2+3",
+                    *cli_arguments,
                     "--provider",
                     "openai-compatible",
                     "--model",
@@ -210,6 +307,7 @@ class OpenAICompatibleModelTests(unittest.TestCase):
                     "--base-url",
                     f"http://{host}:{port}/v1",
                 ],
+                input=stdin,
                 capture_output=True,
                 encoding="utf-8",
                 timeout=5,
@@ -219,14 +317,7 @@ class OpenAICompatibleModelTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout, "模型得到 5。\n")
-        self.assertEqual(len(received), 2)
-        self.assertEqual(received[0]["model"], "mock-model")
-        self.assertEqual(received[0]["messages"][-1]["content"], "请用工具计算 2+3")
-        self.assertEqual(received[0]["tools"][0]["function"]["name"], "add")
-        self.assertEqual(received[1]["messages"][-1]["tool_call_id"], "mock-call-1")
-        self.assertEqual(received[1]["messages"][-1]["content"], "5")
+        return completed, received
 
     def test_cli_reports_unavailable_model_server(self) -> None:
         completed = subprocess.run(
