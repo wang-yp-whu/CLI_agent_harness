@@ -10,7 +10,7 @@ from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 from .chat_stream import ChatStreamError, read_chat_stream
 from .config import DEEPSEEK_BASE_URL, validate_base_url
@@ -75,7 +75,7 @@ class OpenAICompatibleModel:
     @contextmanager
     def _open_response(self, request: Request) -> Iterator[HTTPResponse]:
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with self._send(request) as response:
                 yield response
         except HTTPError as exc:
             with exc:
@@ -85,6 +85,9 @@ class OpenAICompatibleModel:
         except (OSError, HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
             raise ModelAdapterError(f"无法连接模型服务：{reason}") from exc
+
+    def _send(self, request: Request) -> HTTPResponse:
+        return urlopen(request, timeout=self.timeout)
 
     def _endpoint_url(self) -> str:
         parsed = urlsplit(self.base_url)
@@ -218,6 +221,19 @@ class OpenAICompatibleModel:
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
         return None
+
+
+class LocalSummaryModel(OpenAICompatibleModel):
+    """Use a loopback OpenAI-compatible server for the explicitly selected summary model."""
+
+    def __init__(self, *, model: str, base_url: str) -> None:
+        super().__init__(model=model, base_url=base_url)
+        if urlsplit(base_url).hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("--summary-base-url 必须使用 localhost、127.0.0.1 或 [::1]。")
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+
+    def _send(self, request: Request) -> HTTPResponse:
+        return self._opener.open(request, timeout=self.timeout)
 
 
 class DeepSeekModel(OpenAICompatibleModel):

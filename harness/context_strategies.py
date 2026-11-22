@@ -1,7 +1,7 @@
 """Built-in context strategies and their factory registry."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .context import (
     DEFAULT_CONTEXT_STRATEGY,
@@ -18,6 +18,7 @@ from .context import (
     TurnExcerpt,
     clip_text,
     clip_tool_results,
+    context_input_json,
     split_turns,
 )
 from .session import AssistantMessage, Message
@@ -113,6 +114,89 @@ class FullHistoryStrategy:
         )
 
 
+DEFAULT_CONTEXT_BUDGET = 16_384
+
+
+class ContextBudgetError(ValueError):
+    def __init__(self, required: int, budget: int) -> None:
+        self.required = required
+        super().__init__(f"系统指令、工具定义和当前轮需要 {required} 字节，上限为 {budget} 字节。")
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetHistoryStrategy:
+    """Fit a contiguous suffix of prior turns, then use spare space for the summary."""
+
+    summarizer: HistorySummarizer
+    max_bytes: int = DEFAULT_CONTEXT_BUDGET
+    name: str = "budget"
+
+    def __post_init__(self) -> None:
+        if self.max_bytes < 1:
+            raise ValueError("--context-budget 必须是正整数。")
+
+    def assemble(
+        self,
+        messages: tuple[Message, ...],
+        *,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        tools: tuple[ToolDefinition, ...] = (),
+    ) -> ModelContext:
+        turns = split_turns(messages)
+        context = ModelContext(self.name, system_prompt, tools, None, (), clip_tool_results(turns[-1]))
+        required = len(context_input_json(context))
+        if required > self.max_bytes:
+            raise ContextBudgetError(required, self.max_bytes)
+        remaining = self.max_bytes - required
+        kept: list[Turn] = []
+        for turn in reversed(turns[:-1]):
+            clipped = clip_tool_results(turn)
+            # The empty JSON array is already counted. Each extra turn adds a comma.
+            cost = len(context_input_json(clipped)) + bool(kept)
+            if cost > remaining:
+                break
+            kept.append(clipped)
+            remaining -= cost
+
+        older_count = len(turns) - 1 - len(kept)
+        context = replace(context, recent_turns=tuple(reversed(kept)))
+        if older_count:
+            marker = HistorySummary(omitted_turns=older_count)
+            # Replace the four bytes of null with the encoded summary.
+            summary_limit = remaining + len(b"null")
+            if len(context_input_json(marker)) <= summary_limit:
+                older = tuple(clip_tool_results(turn) for turn in turns[:older_count])
+                summary = _fit_summary(self.summarizer.summarize(older), older_count, summary_limit)
+                context = replace(context, history_summary=summary)
+        return context
+
+
+def _fit_summary(summary: HistorySummary, older_count: int, limit: int) -> HistorySummary:
+    if len(context_input_json(summary)) <= limit:
+        return summary
+    if summary.content is not None:
+        # Cut at a character boundary and account for JSON escaping and UTF-8.
+        low, high = 0, len(summary.content)
+        best = HistorySummary(omitted_turns=older_count)
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = replace(summary, content=summary.content[:middle] + "…")
+            if len(context_input_json(candidate)) <= limit:
+                best = candidate
+                low = middle + 1
+            else:
+                high = middle - 1
+        return best
+
+    for removed in range(1, len(summary.excerpts) + 1):
+        candidate = HistorySummary(
+            excerpts=summary.excerpts[removed:], omitted_turns=summary.omitted_turns + removed,
+        )
+        if len(context_input_json(candidate)) <= limit:
+            return candidate
+    return HistorySummary(omitted_turns=older_count)
+
+
 class ContextStrategyRegistry:
     """Small extension point: register strategy factories, then select by name."""
 
@@ -145,6 +229,7 @@ class ContextStrategyRegistry:
 context_strategies = ContextStrategyRegistry()
 context_strategies.register(DEFAULT_CONTEXT_STRATEGY, lambda: RecentTurnsStrategy(ExtractiveHistorySummarizer()))
 context_strategies.register("full", FullHistoryStrategy)
+context_strategies.register("budget", lambda: BudgetHistoryStrategy(ExtractiveHistorySummarizer()))
 
 
 def assemble_context(
