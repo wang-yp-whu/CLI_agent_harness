@@ -8,7 +8,8 @@ import sys
 from dataclasses import asdict, fields, is_dataclass
 
 from .config import RuntimeConfig
-from .context import assemble_context
+from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy
+from .context_strategies import context_strategies
 from .fake_model import respond
 from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
 
@@ -47,6 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="以 JSON 显示运行配置并退出。",
     )
     parser.add_argument(
+        "--context-strategy",
+        choices=context_strategies.names,
+        default=DEFAULT_CONTEXT_STRATEGY,
+        help="选择上下文组装策略（默认 %(default)s）。",
+    )
+    parser.add_argument(
         "--show-context",
         action="store_true",
         help="每次调用假模型前，将含对话内容的上下文以单行 JSON 写入标准错误。",
@@ -73,9 +80,15 @@ def _context_json_fields(value: object) -> dict[str, object]:
     return values
 
 
-def reply_to_user(session: Session, prompt: str, *, show_context: bool) -> None:
+def reply_to_user(
+    session: Session,
+    prompt: str,
+    *,
+    strategy: ContextStrategy,
+    show_context: bool,
+) -> None:
     session.append(UserMessage(prompt))
-    context = assemble_context(session.messages)
+    context = strategy.assemble(session.messages)
     if show_context:
         print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
     reply = respond(context)
@@ -83,7 +96,7 @@ def reply_to_user(session: Session, prompt: str, *, show_context: bool) -> None:
     print(reply.content, flush=True)
 
 
-def chat(session: Session, *, show_context: bool) -> int:
+def chat(session: Session, *, strategy: ContextStrategy, show_context: bool) -> int:
     interactive = sys.stdin.isatty()
     while True:
         if interactive:
@@ -92,7 +105,12 @@ def chat(session: Session, *, show_context: bool) -> int:
         if not line:
             return 0
         if prompt := line.strip():
-            reply_to_user(session, prompt, show_context=show_context)
+            reply_to_user(
+                session,
+                prompt,
+                strategy=strategy,
+                show_context=show_context,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
             max_rounds=args.max_rounds,
+            context_strategy=args.context_strategy,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -113,15 +132,29 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
         return 0
 
+    try:
+        strategy = context_strategies.create(config.context_strategy)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     session = Session()
     try:
         if args.chat:
-            return chat(session, show_context=args.show_context)
+            return chat(
+                session,
+                strategy=strategy,
+                show_context=args.show_context,
+            )
         prompt = read_prompt(args.prompt)
         if not prompt:
             print("错误：输入不能为空。", file=sys.stderr)
             return 2
-        reply_to_user(session, prompt, show_context=args.show_context)
+        reply_to_user(
+            session,
+            prompt,
+            strategy=strategy,
+            show_context=args.show_context,
+        )
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
         return 130
