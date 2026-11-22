@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     input_mode.add_argument(
         "--call-tool",
         metavar="NAME",
-        help="直接执行一个已注册工具（本实验内置 add）。",
+        help="直接执行一个内置工具（add、text_stats、sort_numbers）。",
     )
     input_mode.add_argument(
         "--chat",

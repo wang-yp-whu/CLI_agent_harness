@@ -23,6 +23,25 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertEqual(json.loads(result.content), 5)
         self.assertFalse(result.is_error)
 
+    def test_sort_numbers_defaults_and_rejects_invalid_options(self) -> None:
+        valid = self.registry.execute(ToolCall("sort", "sort_numbers", {"values": [3, 1, 3]}))
+        self.assertFalse(valid.is_error)
+        self.assertEqual(json.loads(valid.content), [1, 3, 3])
+
+        cases = (
+            ({"values": [1, "2"]}, "必须是 number"),
+            ({"values": [True]}, "必须是 number"),
+            ({"values": [1], "options": {"unique": "false"}}, "必须是 boolean"),
+            ({"values": [1], "options": {"order": "reverse"}}, "必须是以下值之一"),
+            ({"values": [1], "options": {"unknown": True}}, "不接受未知参数"),
+        )
+        for arguments, error in cases:
+            with self.subTest(arguments=arguments):
+                result = self.registry.execute(ToolCall("sort", "sort_numbers", arguments))
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.tool_call_id, "sort")
+                self.assertIn(error, result.content)
+
     def test_missing_required_arguments_return_structured_error(self) -> None:
         result = self.execute_add({"a": 2})
 
@@ -120,6 +139,15 @@ class ToolRegistryTests(unittest.TestCase):
     def test_cli_validates_arguments_and_displays_result(self) -> None:
         cases = [
             (("--call-tool", "add", "--tool-args", '{"a":2,"b":3}'), 0, "5\n", ""),
+            (
+                ("--call-tool", "text_stats", "--tool-args", '{"text":"你好 CLI"}'),
+                0, '{"characters":6,"words":2,"lines":1}\n', "",
+            ),
+            (
+                ("--call-tool", "sort_numbers", "--tool-args",
+                 '{"values":[3,1.5,3,-2],"options":{"order":"desc","unique":true}}'),
+                0, "[3,1.5,-2]\n", "",
+            ),
             (("--call-tool", "add", "--tool-args", '{"a":2}'), 2, "", "缺少必需参数"),
             (("--call-tool", "add", "--tool-args", '{"a":"2","b":3}'), 2, "", "必须是 integer"),
             (("--call-tool", "add", "--tool-args", '{"a":2,"b":3,"c":4}'), 2, "", "未知参数"),
@@ -152,9 +180,11 @@ class ToolRegistryTests(unittest.TestCase):
         )
         context = json.loads(result.stderr)
 
-        self.assertEqual(len(context["tools"]), 1)
-        self.assertEqual(context["tools"][0]["name"], "add")
-        self.assertEqual(context["tools"][0]["parameters"]["required"], ["a", "b"])
+        tools = {tool["name"]: tool["parameters"] for tool in context["tools"]}
+        self.assertEqual(set(tools), {"add", "text_stats", "sort_numbers"})
+        self.assertEqual(tools["add"]["required"], ["a", "b"])
+        self.assertEqual(tools["text_stats"]["required"], ["text"])
+        self.assertEqual(tools["sort_numbers"]["required"], ["values"])
 
 
 if __name__ == "__main__":
