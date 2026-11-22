@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from .config import validate_base_url
+from .config import DEEPSEEK_BASE_URL, validate_base_url
 from .context import HistorySummary, ModelContext
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 
@@ -17,7 +19,7 @@ DEFAULT_REQUEST_TIMEOUT = 120
 
 
 class ModelAdapterError(RuntimeError):
-    """A local model request failed or returned an invalid response."""
+    """A model request failed or returned an invalid response."""
 
 
 class OpenAICompatibleModel:
@@ -34,24 +36,7 @@ class OpenAICompatibleModel:
         self.timeout = timeout
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
-        payload = self.build_payload(context, model=self.model)
-        request = Request(
-            self._endpoint_url(),
-            data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlopen(request, timeout=self.timeout) as response:
-                body = response.read()
-        except HTTPError as exc:
-            detail = _response_excerpt(exc.read())
-            suffix = f"：{detail}" if detail else "。"
-            raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise ModelAdapterError(f"无法连接模型服务：{reason}") from exc
-
+        body = self._read_response(self._build_request(context))
         try:
             response_data = json.loads(
                 body.decode("utf-8"),
@@ -60,6 +45,28 @@ class OpenAICompatibleModel:
         except (UnicodeDecodeError, ValueError) as exc:
             raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from exc
         return self.parse_response(response_data)
+
+    def _build_request(self, context: ModelContext) -> Request:
+        payload = self.build_payload(context, model=self.model)
+        return Request(
+            self._endpoint_url(),
+            data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+
+    def _read_response(self, request: Request) -> bytes:
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                return response.read()
+        except HTTPError as exc:
+            with exc:
+                detail = _response_excerpt(exc.read())
+            suffix = f"：{detail}" if detail else "。"
+            raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ModelAdapterError(f"无法连接模型服务：{reason}") from exc
 
     def _endpoint_url(self) -> str:
         parsed = urlsplit(self.base_url)
@@ -185,6 +192,51 @@ class OpenAICompatibleModel:
         if not isinstance(arguments, dict):
             raise ModelAdapterError(f"{path}.function.arguments 必须解码为 JSON object。")
         return ToolCall(id=call_id, name=name, arguments=arguments)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
+
+
+class DeepSeekModel(OpenAICompatibleModel):
+    """Use authenticated, non-thinking Chat Completions at DeepSeek's official endpoint."""
+
+    def __init__(self, *, model: str, api_key: str) -> None:
+        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL)
+        if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
+            raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
+        self._api_key = api_key
+        self._opener = build_opener(_NoRedirect())
+
+    def _endpoint_url(self) -> str:
+        return f"{DEEPSEEK_BASE_URL}/chat/completions"
+
+    @classmethod
+    def build_payload(cls, context: ModelContext, *, model: str) -> dict[str, Any]:
+        payload = super().build_payload(context, model=model)
+        payload["thinking"] = {"type": "disabled"}
+        return payload
+
+    def _build_request(self, context: ModelContext) -> Request:
+        request = super()._build_request(context)
+        request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+        return request
+
+    def _read_response(self, request: Request) -> bytes:
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                return response.read()
+        except HTTPError as exc:
+            exc.close()
+            hints = {
+                401: "请检查 DEEPSEEK_API_KEY 是否有效。",
+                402: "请检查 DeepSeek 账户余额。",
+                429: "请求过于频繁，请稍后重试。",
+            }
+            raise ModelAdapterError(f"DeepSeek API 返回 HTTP {exc.code}。{hints.get(exc.code, '')}") from None
+        except (OSError, HTTPException):
+            raise ModelAdapterError("DeepSeek API 通信失败，请检查网络、代理或 TLS 配置。") from None
 
 
 def _summary_text(summary: HistorySummary) -> str:
