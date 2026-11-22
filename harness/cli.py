@@ -8,6 +8,8 @@ import sys
 from dataclasses import asdict
 
 from .config import RuntimeConfig
+from .fake_model import respond
+from .session import Session, UserMessage
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
@@ -19,10 +21,16 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python3 -m harness",
         description=PROGRAM_DESCRIPTION,
     )
-    parser.add_argument(
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument(
         "prompt",
         nargs="?",
         help="要发送给 Agent 的一条输入。省略时从标准输入读取。",
+    )
+    input_mode.add_argument(
+        "--chat",
+        action="store_true",
+        help="开启多轮会话。交互时按 Ctrl+D 结束，也可逐行从标准输入读取。",
     )
     parser.add_argument("--model", type=str.strip, help="本地模型名称。")
     parser.add_argument("--base-url", help="本地模型服务地址，例如 http://localhost:8000/v1。")
@@ -50,9 +58,25 @@ def read_prompt(prompt: str | None) -> str:
     return sys.stdin.readline().strip()
 
 
-def respond(prompt: str) -> str:
-    """Return the fixed response used by the first CLI experiment."""
-    return f"收到：{prompt}"
+def reply_to_user(session: Session, prompt: str) -> None:
+    user_message = UserMessage(prompt)
+    history = session.messages
+    session.append(user_message)
+    reply = respond(user_message, history)
+    session.append(reply)
+    print(reply.content, flush=True)
+
+
+def chat(session: Session) -> int:
+    interactive = sys.stdin.isatty()
+    while True:
+        if interactive:
+            print("你> ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return 0
+        if prompt := line.strip():
+            reply_to_user(session, prompt)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -73,18 +97,20 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
         return 0
 
+    session = Session()
     try:
+        if args.chat:
+            return chat(session)
         prompt = read_prompt(args.prompt)
+        if not prompt:
+            print("错误：输入不能为空。", file=sys.stderr)
+            return 2
+        reply_to_user(session, prompt)
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
         return 130
     except (OSError, UnicodeError) as exc:
-        print(f"错误：无法读取输入（{exc}）。", file=sys.stderr)
+        print(f"错误：标准输入或输出读写失败（{exc}）。", file=sys.stderr)
         return 1
 
-    if not prompt:
-        print("错误：输入不能为空。", file=sys.stderr)
-        return 2
-
-    print(respond(prompt))
     return 0
