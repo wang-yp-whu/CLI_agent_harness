@@ -12,7 +12,6 @@ from harness.context import (
     TOOL_OUTPUT_LIMIT,
     HistorySummary,
     ModelContext,
-    ToolDefinition,
     Turn,
 )
 from harness.context_strategies import (
@@ -23,6 +22,7 @@ from harness.context_strategies import (
     assemble_context,
 )
 from harness.session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
+from harness.tools import ToolDefinition
 
 
 def user_turn(text: str) -> tuple[UserMessage, AssistantMessage]:

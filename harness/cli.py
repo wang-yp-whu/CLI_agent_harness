@@ -11,7 +11,8 @@ from .config import RuntimeConfig
 from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy
 from .context_strategies import context_strategies
 from .fake_model import respond
-from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
+from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
+from .tools import ToolRegistry, build_default_tool_registry
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
@@ -30,6 +31,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="要发送给 Agent 的一条输入。省略时从标准输入读取。",
     )
     input_mode.add_argument(
+        "--call-tool",
+        metavar="NAME",
+        help="直接执行一个已注册工具（本实验内置 add）。",
+    )
+    input_mode.add_argument(
         "--chat",
         action="store_true",
         help="开启多轮会话。交互时按 Ctrl+D 结束，也可逐行从标准输入读取。",
@@ -46,6 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--show-config",
         action="store_true",
         help="以 JSON 显示运行配置并退出。",
+    )
+    parser.add_argument(
+        "--tool-args",
+        default=None,
+        metavar="JSON",
+        help="工具参数 JSON（不传时默认为空对象）。",
     )
     parser.add_argument(
         "--context-strategy",
@@ -86,9 +98,10 @@ def reply_to_user(
     *,
     strategy: ContextStrategy,
     show_context: bool,
+    tools: ToolRegistry,
 ) -> None:
     session.append(UserMessage(prompt))
-    context = strategy.assemble(session.messages)
+    context = strategy.assemble(session.messages, tools=tools.definitions)
     if show_context:
         print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
     reply = respond(context)
@@ -96,7 +109,13 @@ def reply_to_user(
     print(reply.content, flush=True)
 
 
-def chat(session: Session, *, strategy: ContextStrategy, show_context: bool) -> int:
+def chat(
+    session: Session,
+    *,
+    strategy: ContextStrategy,
+    show_context: bool,
+    tools: ToolRegistry,
+) -> int:
     interactive = sys.stdin.isatty()
     while True:
         if interactive:
@@ -110,7 +129,23 @@ def chat(session: Session, *, strategy: ContextStrategy, show_context: bool) -> 
                 prompt,
                 strategy=strategy,
                 show_context=show_context,
+                tools=tools,
             )
+
+
+def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
+    try:
+        arguments = json.loads(raw_arguments)
+    except json.JSONDecodeError as exc:
+        print(f"错误：--tool-args 不是有效 JSON（{exc.msg}，第 {exc.lineno} 行第 {exc.colno} 列）。", file=sys.stderr)
+        return 2
+
+    result = registry.execute(ToolCall(id="cli-manual-call", name=name, arguments=arguments))
+    if result.is_error:
+        print(f"工具错误：{result.content}", file=sys.stderr)
+        return 2
+    print(result.content)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -132,6 +167,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
         return 0
 
+    if args.tool_args is not None and args.call_tool is None:
+        parser.error("--tool-args 只能与 --call-tool 一起使用。")
+
+    registry = build_default_tool_registry()
+    if args.call_tool is not None:
+        try:
+            return call_tool(
+                registry,
+                args.call_tool,
+                args.tool_args if args.tool_args is not None else "{}",
+            )
+        except KeyboardInterrupt:
+            print("\n已取消。", file=sys.stderr)
+            return 130
+        except (OSError, UnicodeError) as exc:
+            print(f"错误：标准输入或输出读写失败（{exc}）。", file=sys.stderr)
+            return 1
+
     try:
         strategy = context_strategies.create(config.context_strategy)
     except ValueError as exc:
@@ -144,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 session,
                 strategy=strategy,
                 show_context=args.show_context,
+                tools=registry,
             )
         prompt = read_prompt(args.prompt)
         if not prompt:
@@ -154,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             prompt,
             strategy=strategy,
             show_context=args.show_context,
+            tools=registry,
         )
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)

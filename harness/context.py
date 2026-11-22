@@ -3,7 +3,8 @@
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from .session import AssistantMessage, JSONValue, Message, ToolResultMessage, UserMessage
+from .session import AssistantMessage, Message, ToolResultMessage, UserMessage
+from .tools import ToolDefinition
 
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -18,13 +19,6 @@ TRUNCATION_MARKER = "\n…[已截断]…\n"
 
 
 type Turn = tuple[Message, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ToolDefinition:
-    name: str
-    description: str
-    parameters: dict[str, JSONValue]
 
 
 @dataclass(frozen=True, slots=True)
