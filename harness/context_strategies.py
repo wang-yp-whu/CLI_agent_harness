@@ -1,0 +1,159 @@
+"""Built-in context strategies and their factory registry."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .context import (
+    DEFAULT_CONTEXT_STRATEGY,
+    DEFAULT_SYSTEM_PROMPT,
+    RECENT_TURN_LIMIT,
+    SUMMARY_EXCERPT_LIMIT,
+    SUMMARY_TURN_LIMIT,
+    ContextStrategy,
+    HistorySummary,
+    HistorySummarizer,
+    ModelContext,
+    ToolDefinition,
+    Turn,
+    TurnExcerpt,
+    clip_text,
+    clip_tool_results,
+    split_turns,
+)
+from .session import AssistantMessage, Message
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractiveHistorySummarizer:
+    """Deterministic baseline: retain short excerpts from the most recent old turns."""
+
+    max_turns: int = SUMMARY_TURN_LIMIT
+    excerpt_limit: int = SUMMARY_EXCERPT_LIMIT
+
+    def __post_init__(self) -> None:
+        if self.max_turns < 1:
+            raise ValueError("max_turns 必须至少为 1。")
+        if self.excerpt_limit < 1:
+            raise ValueError("excerpt_limit 必须是正整数。")
+
+    def summarize(self, turns: tuple[Turn, ...]) -> HistorySummary:
+        visible_turns = turns[-self.max_turns:]
+        return HistorySummary(
+            excerpts=tuple(self._summarize_turn(turn) for turn in visible_turns),
+            omitted_turns=len(turns) - len(visible_turns),
+        )
+
+    def _summarize_turn(self, turn: Turn) -> TurnExcerpt:
+        user = turn[0].content
+        last = turn[-1]
+        assistant = last.content if isinstance(last, AssistantMessage) and not last.tool_calls else ""
+        return TurnExcerpt(
+            user=clip_text(user, self.excerpt_limit),
+            assistant=clip_text(assistant, self.excerpt_limit),
+            user_truncated=len(user) > self.excerpt_limit,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RecentTurnsStrategy:
+    """Keep a rolling window of complete turns and summarize older turns."""
+
+    summarizer: HistorySummarizer
+    recent_turn_limit: int = RECENT_TURN_LIMIT
+    name: str = DEFAULT_CONTEXT_STRATEGY
+
+    def __post_init__(self) -> None:
+        if self.recent_turn_limit < 0:
+            raise ValueError("recent_turn_limit 不能为负数。")
+
+    def assemble(
+        self,
+        messages: tuple[Message, ...],
+        *,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        tools: tuple[ToolDefinition, ...] = (),
+    ) -> ModelContext:
+        turns = split_turns(messages)
+        completed_turns, current_turn = turns[:-1], turns[-1]
+        split_at = max(0, len(completed_turns) - self.recent_turn_limit)
+        older_turns, recent_turns = completed_turns[:split_at], completed_turns[split_at:]
+        summary_input = tuple(clip_tool_results(turn) for turn in older_turns)
+        summary = self.summarizer.summarize(summary_input) if summary_input else None
+        return ModelContext(
+            strategy=self.name,
+            system_prompt=system_prompt,
+            tools=tools,
+            history_summary=summary,
+            recent_turns=tuple(clip_tool_results(turn) for turn in recent_turns),
+            current_turn=clip_tool_results(current_turn),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FullHistoryStrategy:
+    """Keep every completed turn, with the same tool-result clipping as recent5."""
+
+    name: str = "full"
+
+    def assemble(
+        self,
+        messages: tuple[Message, ...],
+        *,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        tools: tuple[ToolDefinition, ...] = (),
+    ) -> ModelContext:
+        turns = split_turns(messages)
+        return ModelContext(
+            strategy=self.name,
+            system_prompt=system_prompt,
+            tools=tools,
+            history_summary=None,
+            recent_turns=tuple(clip_tool_results(turn) for turn in turns[:-1]),
+            current_turn=clip_tool_results(turns[-1]),
+        )
+
+
+class ContextStrategyRegistry:
+    """Small extension point: register strategy factories, then select by name."""
+
+    def __init__(self) -> None:
+        self._factories: dict[str, Callable[[], ContextStrategy]] = {}
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._factories))
+
+    def register(self, name: str, factory: Callable[[], ContextStrategy]) -> None:
+        if not name or name.strip() != name:
+            raise ValueError("策略名称必须是非空且不含首尾空格的字符串。")
+        if name in self._factories:
+            raise ValueError(f"上下文策略已注册：{name}")
+        self._factories[name] = factory
+
+    def create(self, name: str) -> ContextStrategy:
+        try:
+            factory = self._factories[name]
+        except KeyError as exc:
+            options = ", ".join(self.names)
+            raise ValueError(f"未知上下文策略 {name!r}；可用策略：{options}。") from exc
+        strategy = factory()
+        if strategy.name != name:
+            raise ValueError(f"工厂返回策略名称 {strategy.name!r}，与注册名称 {name!r} 不一致。")
+        return strategy
+
+
+context_strategies = ContextStrategyRegistry()
+context_strategies.register(DEFAULT_CONTEXT_STRATEGY, lambda: RecentTurnsStrategy(ExtractiveHistorySummarizer()))
+context_strategies.register("full", FullHistoryStrategy)
+
+
+def assemble_context(
+    messages: tuple[Message, ...],
+    *,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    tools: tuple[ToolDefinition, ...] = (),
+    strategy: ContextStrategy | None = None,
+) -> ModelContext:
+    """Assemble context with an injected strategy; defaults to the rolling-window baseline."""
+    selected = strategy if strategy is not None else context_strategies.create(DEFAULT_CONTEXT_STRATEGY)
+    return selected.assemble(messages, system_prompt=system_prompt, tools=tools)

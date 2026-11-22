@@ -3,12 +3,15 @@
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .context import DEFAULT_CONTEXT_STRATEGY
+
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     model: str | None
     base_url: str | None
     max_rounds: int
+    context_strategy: str = DEFAULT_CONTEXT_STRATEGY
 
     def __post_init__(self) -> None:
         if self.model is not None and not self.model.strip():
@@ -17,6 +20,8 @@ class RuntimeConfig:
             validate_base_url(self.base_url)
         if self.max_rounds < 1:
             raise ValueError("--max-rounds 必须是正整数。")
+        if not self.context_strategy.strip():
+            raise ValueError("--context-strategy 不能为空。")
 
 
 def validate_base_url(value: str) -> None:
