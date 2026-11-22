@@ -1,6 +1,7 @@
 """Provider-independent messages and in-memory conversation history."""
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
@@ -8,6 +9,8 @@ type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, J
 
 @dataclass(frozen=True, slots=True)
 class UserMessage:
+    role: ClassVar[str] = "user"
+
     content: str
 
 
@@ -20,12 +23,16 @@ class ToolCall:
 
 @dataclass(frozen=True, slots=True)
 class AssistantMessage:
+    role: ClassVar[str] = "assistant"
+
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ToolResultMessage:
+    role: ClassVar[str] = "tool"
+
     tool_call_id: str
     content: str
     is_error: bool = False
