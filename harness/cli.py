@@ -1,9 +1,13 @@
-"""The first command-line interface for the CLI Agent Harness."""
+"""Command-line interface for the CLI Agent Harness."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from dataclasses import asdict
+
+from .config import RuntimeConfig
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
@@ -19,6 +23,19 @@ def build_parser() -> argparse.ArgumentParser:
         "prompt",
         nargs="?",
         help="要发送给 Agent 的一条输入。省略时从标准输入读取。",
+    )
+    parser.add_argument("--model", type=str.strip, help="本地模型名称。")
+    parser.add_argument("--base-url", help="本地模型服务地址，例如 http://localhost:8000/v1。")
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=8,
+        help="每次运行的模型调用轮数上限（默认 %(default)s）。",
+    )
+    parser.add_argument(
+        "--show-config",
+        action="store_true",
+        help="以 JSON 显示运行配置并退出。",
     )
     return parser
 
@@ -42,6 +59,19 @@ def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    try:
+        config = RuntimeConfig(
+            model=args.model,
+            base_url=args.base_url,
+            max_rounds=args.max_rounds,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.show_config:
+        print(json.dumps(asdict(config), ensure_ascii=False, indent=2))
+        return 0
 
     try:
         prompt = read_prompt(args.prompt)
