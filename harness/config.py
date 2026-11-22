@@ -6,18 +6,31 @@ from urllib.parse import urlsplit
 from .context import DEFAULT_CONTEXT_STRATEGY
 
 
+DEFAULT_MODEL_BASE_URL = "http://localhost:11434/v1"
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     model: str | None
     base_url: str | None
     max_rounds: int
     context_strategy: str = DEFAULT_CONTEXT_STRATEGY
+    provider: str = "fake"
 
     def __post_init__(self) -> None:
+        if self.provider not in {"fake", "openai-compatible"}:
+            raise ValueError("--provider 必须是 fake 或 openai-compatible。")
         if self.model is not None and not self.model.strip():
             raise ValueError("--model 不能为空。")
         if self.base_url is not None:
             validate_base_url(self.base_url)
+        if self.provider == "openai-compatible":
+            if self.model is None:
+                raise ValueError("--provider openai-compatible 需要 --model。")
+            if self.base_url is None:
+                object.__setattr__(self, "base_url", DEFAULT_MODEL_BASE_URL)
+        elif self.model is not None or self.base_url is not None:
+            raise ValueError("指定 --model 或 --base-url 时，还需要 --provider openai-compatible。")
         if self.max_rounds < 1:
             raise ValueError("--max-rounds 必须是正整数。")
         if not self.context_strategy.strip():
