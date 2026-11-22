@@ -1,0 +1,178 @@
+"""Tool definitions, JSON-schema validation, and safe dispatch."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import json
+
+from .session import JSONValue, ToolCall, ToolResultMessage
+
+
+ToolHandler = Callable[[dict[str, JSONValue]], JSONValue]
+_JSON_TYPES = {"null", "boolean", "integer", "number", "string", "object", "array"}
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    name: str
+    description: str
+    parameters: dict[str, JSONValue]
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredTool:
+    definition: ToolDefinition
+    handler: ToolHandler
+
+
+class ToolRegistry:
+    """Own the available tool definitions and execute calls after validation."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, RegisteredTool] = {}
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._tools)
+
+    @property
+    def definitions(self) -> tuple[ToolDefinition, ...]:
+        return tuple(tool.definition for tool in self._tools.values())
+
+    def register(self, definition: ToolDefinition, handler: ToolHandler) -> None:
+        if not definition.name or definition.name.strip() != definition.name:
+            raise ValueError("工具名称必须是非空且不含首尾空格的字符串。")
+        if definition.name in self._tools:
+            raise ValueError(f"工具已注册：{definition.name}")
+        self._validate_schema(definition.parameters, path=f"工具 {definition.name} 参数 schema")
+        if definition.parameters.get("type") != "object":
+            raise ValueError("工具参数 schema 的顶层 type 必须是 object。")
+        self._tools[definition.name] = RegisteredTool(definition, handler)
+
+    def execute(self, call: ToolCall) -> ToolResultMessage:
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return self._error(call, f"未知工具：{call.name}")
+
+        try:
+            self._validate_arguments(tool.definition.parameters, call.arguments)
+            result = tool.handler(call.arguments)
+            self._ensure_json_value(result, path="工具结果")
+            content = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            return self._error(call, str(exc))
+        except Exception as exc:  # Keep tool failures inside the structured tool-result channel.
+            return self._error(call, f"工具 {call.name!r} 执行失败：{exc}")
+
+        return ToolResultMessage(tool_call_id=call.id, content=content)
+
+    @staticmethod
+    def _error(call: ToolCall, message: str) -> ToolResultMessage:
+        return ToolResultMessage(tool_call_id=call.id, content=message, is_error=True)
+
+    @classmethod
+    def _validate_schema(cls, schema: object, *, path: str) -> None:
+        if not isinstance(schema, dict):
+            raise ValueError(f"{path} 必须是 JSON object。")
+        value_type = schema.get("type")
+        if not isinstance(value_type, str) or value_type not in _JSON_TYPES:
+            raise ValueError(f"{path}.type 必须是支持的 JSON 类型。")
+        if "enum" in schema and not isinstance(schema["enum"], list):
+            raise ValueError(f"{path}.enum 必须是数组。")
+        if value_type == "object":
+            properties = schema.get("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError(f"{path}.properties 必须是 object。")
+            required = schema.get("required", [])
+            if not isinstance(required, list) or any(not isinstance(name, str) for name in required):
+                raise ValueError(f"{path}.required 必须是字符串数组。")
+            if any(name not in properties for name in required):
+                raise ValueError(f"{path}.required 中的字段必须定义在 properties 中。")
+            if not isinstance(schema.get("additionalProperties", True), bool):
+                raise ValueError(f"{path}.additionalProperties 必须是 boolean。")
+            for name, child in properties.items():
+                cls._validate_schema(child, path=f"{path}.properties.{name}")
+        elif value_type == "array":
+            cls._validate_schema(schema.get("items"), path=f"{path}.items")
+
+    @classmethod
+    def _validate_arguments(cls, schema: dict[str, JSONValue], arguments: object) -> None:
+        if not isinstance(arguments, dict):
+            raise ValueError("工具参数必须是 JSON object。")
+        cls._ensure_json_value(arguments, path="参数")
+        cls._validate_value(schema, arguments, path="参数")
+
+    @classmethod
+    def _ensure_json_value(cls, value: object, *, path: str) -> None:
+        if value is None or isinstance(value, (bool, int, str)):
+            return
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError(f"{path} 必须是有效 JSON 数值。")
+            return
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                cls._ensure_json_value(item, path=f"{path}[{index}]")
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"{path} 的对象键必须是字符串。")
+                cls._ensure_json_value(item, path=f"{path}.{key}")
+            return
+        raise ValueError(f"{path} 包含非 JSON 类型：{type(value).__name__}。")
+
+    @classmethod
+    def _validate_value(cls, schema: dict[str, JSONValue], value: object, *, path: str) -> None:
+        value_type = schema["type"]
+        matches = {
+            "null": value is None,
+            "boolean": isinstance(value, bool),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "string": isinstance(value, str),
+            "object": isinstance(value, dict),
+            "array": isinstance(value, list),
+        }[value_type]
+        if not matches:
+            raise ValueError(f"{path} 必须是 {value_type}，实际收到 {type(value).__name__}。")
+        if "enum" in schema and value not in schema["enum"]:
+            choices = ", ".join(repr(choice) for choice in schema["enum"])
+            raise ValueError(f"{path} 必须是以下值之一：{choices}。")
+
+        if value_type == "object":
+            properties = schema.get("properties", {})
+            required = schema.get("required", [])
+            missing = [name for name in required if name not in value]
+            if missing:
+                raise ValueError(f"缺少必需参数：{', '.join(missing)}。")
+            for name in value.keys() - properties.keys():
+                if schema.get("additionalProperties", True) is False:
+                    raise ValueError(f"不接受未知参数：{name}。")
+            for name, child_schema in properties.items():
+                if name in value:
+                    cls._validate_value(child_schema, value[name], path=f"参数 {name}")
+        elif value_type == "array":
+            for index, item in enumerate(value):
+                cls._validate_value(schema["items"], item, path=f"{path}[{index}]")
+
+
+def build_default_tool_registry() -> ToolRegistry:
+    """Register the side-effect-free add tool used in the tool-execution experiment."""
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="add",
+            description="将两个整数相加并返回总和。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "a": {"type": "integer", "description": "第一个加数"},
+                    "b": {"type": "integer", "description": "第二个加数"},
+                },
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            },
+        ),
+        lambda arguments: arguments["a"] + arguments["b"],
+    )
+    return registry
