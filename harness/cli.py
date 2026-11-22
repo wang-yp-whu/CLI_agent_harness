@@ -7,8 +7,9 @@ import json
 import sys
 from dataclasses import asdict, fields, is_dataclass
 
+from .agent_loop import AgentLoop, AgentRunResult
 from .config import RuntimeConfig
-from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy
+from .context import DEFAULT_CONTEXT_STRATEGY, ContextStrategy, ModelContext
 from .context_strategies import context_strategies
 from .fake_model import respond
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
@@ -68,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--show-context",
         action="store_true",
-        help="每次调用假模型前，将含对话内容的上下文以单行 JSON 写入标准错误。",
+        help="每次调用模型前，将含对话内容的上下文以单行 JSON 写入标准错误。",
     )
     return parser
 
@@ -99,14 +100,29 @@ def reply_to_user(
     strategy: ContextStrategy,
     show_context: bool,
     tools: ToolRegistry,
-) -> None:
+    max_rounds: int,
+) -> AgentRunResult:
     session.append(UserMessage(prompt))
-    context = strategy.assemble(session.messages, tools=tools.definitions)
-    if show_context:
-        print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
-    reply = respond(context)
-    session.append(reply)
-    print(reply.content, flush=True)
+
+    def observe_context(context: ModelContext, _round_number: int) -> None:
+        if show_context:
+            print(json.dumps(context, ensure_ascii=False, default=_context_json_fields), file=sys.stderr)
+
+    result = AgentLoop(
+        model=respond,
+        tools=tools,
+        strategy=strategy,
+        max_rounds=max_rounds,
+    ).run(session, on_context=observe_context)
+    if result.completed:
+        assert result.final_message is not None
+        print(result.final_message.content, flush=True)
+    else:
+        print(
+            f"未完成：达到 --max-rounds={max_rounds}，工具已执行但尚未生成最终答复。",
+            file=sys.stderr,
+        )
+    return result
 
 
 def chat(
@@ -115,22 +131,26 @@ def chat(
     strategy: ContextStrategy,
     show_context: bool,
     tools: ToolRegistry,
+    max_rounds: int,
 ) -> int:
     interactive = sys.stdin.isatty()
+    all_turns_completed = True
     while True:
         if interactive:
             print("你> ", end="", file=sys.stderr, flush=True)
         line = sys.stdin.readline()
         if not line:
-            return 0
+            return 0 if all_turns_completed else 1
         if prompt := line.strip():
-            reply_to_user(
+            result = reply_to_user(
                 session,
                 prompt,
                 strategy=strategy,
                 show_context=show_context,
                 tools=tools,
+                max_rounds=max_rounds,
             )
+            all_turns_completed = all_turns_completed and result.completed
 
 
 def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
@@ -198,18 +218,21 @@ def main(argv: list[str] | None = None) -> int:
                 strategy=strategy,
                 show_context=args.show_context,
                 tools=registry,
+                max_rounds=config.max_rounds,
             )
         prompt = read_prompt(args.prompt)
         if not prompt:
             print("错误：输入不能为空。", file=sys.stderr)
             return 2
-        reply_to_user(
+        result = reply_to_user(
             session,
             prompt,
             strategy=strategy,
             show_context=args.show_context,
             tools=registry,
+            max_rounds=config.max_rounds,
         )
+        return 0 if result.completed else 1
     except KeyboardInterrupt:
         print("\n已取消。", file=sys.stderr)
         return 130
