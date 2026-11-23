@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from time import perf_counter
 
-from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn
+from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn, pending_tools
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import (
     DEFAULT_CONTEXT_STRATEGY, DEFAULT_SYSTEM_PROMPT, ContextStrategy, HistorySummarizer, ModelContext,
@@ -29,8 +29,10 @@ from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
+from .memory import WorkspaceMemory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import PermissionConfigError, PermissionPolicy
+from .python_tool import register_python_tool
 from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
@@ -44,6 +46,10 @@ from .workspace import Workspace, WorkspaceError
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
 
 type RetrieveReferences = Callable[[str], tuple[RetrievedReference, ...]]
+
+
+class MemoryReadError(ValueError):
+    pass
 
 
 @dataclass
@@ -114,6 +120,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="从 --session 中恢复最近一个未完成的回合。",
     )
+    input_mode.add_argument("--pending-tools", action="store_true", help="列出 --session 中状态未知的工具调用。")
+    input_mode.add_argument("--resolve-tool", metavar="CALL_ID", help="为首个待核对调用记录人工核对结果。")
+    input_mode.add_argument("--memory-list", action="store_true", help="列出工作区的结构化记忆。")
+    input_mode.add_argument("--memory-set", metavar="KEY", help="写入或更新工作区记忆。")
+    input_mode.add_argument("--memory-delete", metavar="KEY", help="删除一条工作区记忆。")
+    parser.add_argument("--memory-value", metavar="TEXT", help="--memory-set 的记忆正文。")
+    parser.add_argument("--memory-source", metavar="TEXT", help="--memory-set 的来源，默认用户显式设置。")
+    parser.add_argument("--use-memory", action="store_true", help="将相关工作区记忆作为参考资料发送给所选模型。")
+    parser.add_argument("--resolution-json", metavar="JSON",
+                        help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
+    parser.add_argument("--python-tool", action="store_true",
+                        help="启用 Docker 隔离的单文件 Python 验证，需要 --workspace。")
     parser.add_argument(
         "--provider",
         choices=("fake", "openai-compatible", "deepseek"),
@@ -576,6 +594,25 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error(str(exc))
 
     comparing = args.compare_context is not None
+    resolving = args.pending_tools or args.resolve_tool is not None
+    memory_admin = args.memory_list or args.memory_set is not None or args.memory_delete is not None
+    if (memory_admin or args.use_memory) and args.workspace is None:
+        parser.error("记忆操作需要 --workspace。")
+    if memory_admin and any((args.use_memory, args.retrieve_sessions, args.show_config, args.list_skills,
+                             args.workspace_init, args.workspace_info, args.session is not None, args.stream)):
+        parser.error("请独立运行记忆管理命令。")
+    if args.use_memory and (resolving or args.call_tool is not None or args.workspace_init
+                            or args.workspace_info or args.list_skills):
+        parser.error("--use-memory 适用于对话、恢复、上下文对比或 --show-config。")
+    if ((args.memory_value is not None) != (args.memory_set is not None)
+            or (args.memory_source is not None and args.memory_set is None)):
+        parser.error("--memory-set 需要 --memory-value，可选 --memory-source。")
+    if resolving and (args.session is None or args.show_config or args.workspace_init or args.workspace_info):
+        parser.error("--pending-tools/--resolve-tool 需要 --session，且应独立运行。")
+    if (args.resolution_json is not None) != (args.resolve_tool is not None):
+        parser.error("--resolve-tool 与 --resolution-json 必须一起使用。")
+    if args.python_tool and (args.workspace is None or args.workspace_init or args.workspace_info or args.list_skills):
+        parser.error("--python-tool 需要 --workspace，适用于对话和工具调用。")
     token_budget = None
     if args.context_window is not None:
         if args.call_tool is not None or args.workspace_init or args.workspace_info or args.list_skills:
@@ -694,8 +731,33 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown["workspace"] = workspace.info()
         if args.file_tools:
             shown["file_tools"] = True
+        if args.python_tool:
+            shown["python_tool"] = True
+        if args.use_memory:
+            shown["use_memory"] = True
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
+
+    memory = None
+    if memory_admin or args.use_memory:
+        assert workspace is not None
+        try:
+            memory = WorkspaceMemory(workspace.root)
+            if args.memory_list:
+                print(json.dumps(memory.entries(), ensure_ascii=False, indent=2))
+                return 0
+            if args.memory_set is not None:
+                memory.update(args.memory_set, value=args.memory_value,
+                              source=args.memory_source if args.memory_source is not None else "用户显式设置")
+                print("已保存记忆。")
+                return 0
+            if args.memory_delete is not None:
+                memory.update(args.memory_delete)
+                print("已删除记忆。")
+                return 0
+        except (OSError, ValueError) as exc:
+            print(f"记忆操作失败：{exc}", file=sys.stderr)
+            return 2
 
     skill_catalog = None
     skill_names = tuple(args.skills or ())
@@ -747,6 +809,13 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         except OSError as exc:
             print(f"工作区文件工具初始化失败：{exc}", file=sys.stderr)
             return 2
+    if args.python_tool:
+        assert workspace is not None
+        try:
+            register_python_tool(registry, workspace)
+        except OSError as exc:
+            print(f"Python 工具初始化失败：{exc}", file=sys.stderr)
+            return 2
     if args.call_tool is not None:
         try:
             return call_tool(
@@ -766,11 +835,28 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             target = Path(session_path).expanduser().resolve()
             if not session_path.strip() or target.is_dir() or target.name.casefold().endswith(".harness.lock"):
                 raise SessionPersistenceError("--session 需要一个会话文件路径，且不能使用 .harness.lock 后缀。")
-            if args.resume and not target.exists():
+            if (args.resume or resolving) and not target.exists():
                 raise CheckpointError("没有可恢复的未完成回合。")
             session_path = str(target)
             resources.enter_context(lock_session(session_path))
         session = load_session(session_path) if session_path is not None else Session()
+        if resolving:
+            calls = pending_tools(session)
+            if args.pending_tools:
+                print(json.dumps([asdict(call) for call in calls], ensure_ascii=False, indent=2))
+                return 0
+            if not calls or calls[0].id != args.resolve_tool:
+                raise CheckpointError("CALL_ID 必须是 --pending-tools 列出的第一个待核对调用。")
+            resolution = json.loads(args.resolution_json)
+            if (not isinstance(resolution, dict) or set(resolution) != {"content", "is_error"}
+                    or not isinstance(resolution["content"], str) or type(resolution["is_error"]) is not bool
+                    or not resolution["content"].strip() or len(resolution["content"]) > 8192):
+                raise CheckpointError("核对结果需要非空 content（最多 8192 字符）和布尔值 is_error。")
+            session.append(ToolResultMessage(calls[0].id, "[用户人工核对结果] " + resolution["content"],
+                                             resolution["is_error"]))
+            save_session(session, session_path)
+            print("已记录核对结果。全部调用核对后，可用 --session PATH --resume 继续。")
+            return 0
         if session_path is not None and not comparing:
             resumable = has_resumable_turn(session)
             if args.resume and not resumable:
@@ -788,6 +874,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.retrieve_sessions:
         assert workspace is not None
         retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path)
+    if memory is not None:
+        session_retrieve = retrieve
+
+        def with_memory(prompt: str) -> tuple[RetrievedReference, ...]:
+            try:
+                matches = memory.retrieve(prompt)
+            except (OSError, ValueError) as exc:
+                raise MemoryReadError(f"记忆读取失败：{exc}") from exc
+            return matches + (session_retrieve(prompt) if session_retrieve is not None else ())
+
+        retrieve = with_memory
 
     if comparing:
         try:
@@ -801,7 +898,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         except KeyboardInterrupt:
             print("\n已取消。", file=sys.stderr)
             return 130
-        except (HistorySummaryError, ModelAdapterError) as exc:
+        except (HistorySummaryError, MemoryReadError, ModelAdapterError) as exc:
             print(f"上下文对比失败：{exc}", file=sys.stderr)
             return 1
         return 0
@@ -942,7 +1039,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
-    except (ContextBudgetError, TokenBudgetError, HistorySummaryError) as exc:
+    except (ContextBudgetError, TokenBudgetError, HistorySummaryError, MemoryReadError) as exc:
         print(f"上下文组装失败：{exc}", file=sys.stderr)
         return 1
     except ModelAdapterError as exc:

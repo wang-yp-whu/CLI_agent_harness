@@ -121,6 +121,14 @@ class WorkspaceFiles:
             "line_truncated": clipped_line,
         }
 
+    def python_source(self, path: str) -> str:
+        parts = self._path(path)
+        if Path(parts[-1]).suffix != ".py":
+            raise ValueError("只能验证工作区内的 .py 文件。")
+        with self._directory(parts[:-1]) as descriptor:
+            source, _ = _read_text(descriptor, parts[-1])
+        return source
+
     def search_text(self, args: dict[str, JSONValue]) -> JSONValue:
         start = self._path(args.get("path", "."), directory=True)
         query = args["query"]

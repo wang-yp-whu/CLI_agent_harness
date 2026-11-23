@@ -16,7 +16,7 @@ _HAN = "\u3400-\u9fff"
 _TERM_RUNS = re.compile(fr"[{_HAN}]+|[^\W_{_HAN}]+")
 
 
-def _terms(text: str) -> set[str]:
+def lexical_terms(text: str) -> set[str]:
     terms = set()
     for run in _TERM_RUNS.findall(text.casefold()):
         if "\u3400" <= run[0] <= "\u9fff" and len(run) > 1:
@@ -30,7 +30,7 @@ def retrieve_references(
     session_dir: Path, prompt: str, *, current_session: str | None = None,
 ) -> tuple[RetrievedReference, ...]:
     """Find excerpts from other sessions by counting shared Chinese bigrams or words."""
-    query_terms = _terms(prompt)
+    query_terms = lexical_terms(prompt)
     if not query_terms:
         return ()
     current = Path(current_session).expanduser().resolve() if current_session is not None else None
@@ -67,7 +67,7 @@ def retrieve_references(
                     continue
                 text = message.content.strip()
                 excerpt = text if len(text) <= MAX_EXCERPT_CHARS else text[:MAX_EXCERPT_CHARS - 1] + "…"
-                score = len(query_terms & _terms(excerpt))
+                score = len(query_terms & lexical_terms(excerpt))
                 if score > best_score:
                     best_score, best_excerpt = score, excerpt
             if best_score:

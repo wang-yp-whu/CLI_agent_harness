@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass, fields, is_dataclass, replace
-from typing import Protocol
+from typing import Literal, Protocol
 
 from .session import AssistantMessage, Message, ToolResultMessage, UserMessage
 from .tools import ToolDefinition
@@ -42,6 +42,7 @@ class HistorySummary:
 class RetrievedReference:
     source: str
     excerpt: str
+    kind: Literal["session", "memory"] = "session"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,8 @@ def context_json_fields(value: object) -> dict[str, object]:
     values = {field.name: getattr(value, field.name) for field in fields(value)}
     if isinstance(value, ModelContext) and not value.retrieved_references:
         del values["retrieved_references"]
+    if isinstance(value, RetrievedReference) and value.kind == "session":
+        del values["kind"]
     if isinstance(value, (UserMessage, AssistantMessage, ToolResultMessage)):
         return {"role": value.role, **values}
     return values
