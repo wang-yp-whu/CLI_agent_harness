@@ -26,6 +26,7 @@ from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import PermissionConfigError, PermissionPolicy
+from .skills import SkillCatalog, SkillError
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, save_session
@@ -108,6 +109,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcp-config",
         metavar="PATH",
         help="启动并接入一个 MCP stdio 服务，发现其工具并加入当前 Agent。",
+    )
+    parser.add_argument(
+        "--skills-dir",
+        action="append",
+        metavar="PATH",
+        help="技能目录，可重复指定；每个子目录中的 SKILL.md 都会被发现。",
+    )
+    parser.add_argument(
+        "--skill",
+        action="append",
+        dest="skills",
+        metavar="NAME",
+        help="启用一个已发现的技能，可重复指定。",
+    )
+    parser.add_argument(
+        "--list-skills",
+        action="store_true",
+        help="列出技能目录中发现的技能并退出。",
     )
     parser.add_argument(
         "--show-config",
@@ -250,10 +269,19 @@ def reply_to_user(
     hooks: Hooks | None = None,
     permissions: PermissionPolicy | None = None,
     approve_tool: Callable[[ToolCall], bool] | None = None,
+    skill_catalog: SkillCatalog | None = None,
+    skill_names: tuple[str, ...] = (),
 ) -> AgentRunResult:
     if hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
     session.append(UserMessage(prompt))
+    active_skills = skill_catalog.select(skill_names) if skill_catalog is not None else ()
+    if active_skills:
+        print(
+            f"[Skill] 已启用：{', '.join(skill.name for skill in active_skills)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def observe_context(context: ModelContext, _round_number: int) -> None:
         if show_context:
@@ -280,6 +308,7 @@ def reply_to_user(
         hooks=hooks,
         permissions=permissions,
         approve_tool=approve_tool,
+        system_prompt=SkillCatalog.system_prompt(active_skills),
     ).run(
         session,
         on_context=observe_context,
@@ -311,6 +340,8 @@ def chat(
     hooks: Hooks | None = None,
     permissions: PermissionPolicy | None = None,
     approve_tool: Callable[[ToolCall], bool] | None = None,
+    skill_catalog: SkillCatalog | None = None,
+    skill_names: tuple[str, ...] = (),
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -336,6 +367,8 @@ def chat(
                     hooks=hooks,
                     permissions=permissions,
                     approve_tool=approve_tool,
+                    skill_catalog=skill_catalog,
+                    skill_names=skill_names,
                 )
             finally:
                 if session_path is not None:
@@ -397,6 +430,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--permissions-config 适用于单轮对话和 --chat。")
     if args.mcp_config is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--mcp-config 适用于单轮对话和 --chat。")
+    if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing):
+        parser.error("--list-skills 不能与输入、--call-tool、--chat 或 --compare-context 一起使用。")
+    if (args.list_skills or args.skills) and args.skills_dir is None:
+        parser.error("使用 --skill 或 --list-skills 时必须同时指定 --skills-dir。")
+    if args.skills_dir is not None and (args.call_tool is not None or args.show_config or comparing):
+        parser.error("--skills-dir 适用于对话和 --list-skills。")
 
     if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
@@ -418,6 +457,26 @@ def main(argv: list[str] | None = None) -> int:
             shown.update(summary_model=args.summary_model, summary_base_url=summary_url)
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
+
+    skill_catalog = None
+    skill_names = tuple(args.skills or ())
+    if args.skills_dir is not None:
+        try:
+            skill_catalog = SkillCatalog.discover(tuple(args.skills_dir))
+        except SkillError as exc:
+            print(f"技能加载失败：{exc}", file=sys.stderr)
+            return 2
+        try:
+            skill_catalog.select(skill_names)
+        except SkillError as exc:
+            print(f"技能加载失败：{exc}", file=sys.stderr)
+            return 2
+        if args.list_skills:
+            print(json.dumps([
+                {"name": skill.name, "description": skill.description, "path": str(skill.path)}
+                for skill in skill_catalog.skills
+            ], ensure_ascii=False, indent=2))
+            return 0
 
     if args.session is not None and args.call_tool is not None:
         parser.error("--session 不能与 --call-tool 一起使用。")
@@ -553,6 +612,8 @@ def main(argv: list[str] | None = None) -> int:
                     hooks=hooks,
                     permissions=permissions,
                     approve_tool=approve_tool,
+                    skill_catalog=skill_catalog,
+                    skill_names=skill_names,
                 )
                 end_reason = "eof"
                 return code
@@ -576,6 +637,8 @@ def main(argv: list[str] | None = None) -> int:
                     hooks=hooks,
                     permissions=permissions,
                     approve_tool=approve_tool,
+                    skill_catalog=skill_catalog,
+                    skill_names=skill_names,
                 )
             finally:
                 if args.session is not None:
