@@ -23,6 +23,7 @@ from .context_strategies import (
 from .fake_model import respond
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
+from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import PermissionConfigError, PermissionPolicy
 from .run_log import JsonlRunLog, RunLogError, open_run_log
@@ -102,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--permissions-config",
         metavar="PATH",
         help="为单轮对话或 --chat 加载工具权限 JSON 配置。",
+    )
+    parser.add_argument(
+        "--mcp-config",
+        metavar="PATH",
+        help="启动并接入一个 MCP stdio 服务，发现其工具并加入当前 Agent。",
     )
     parser.add_argument(
         "--show-config",
@@ -389,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--hooks-config 适用于单轮对话和 --chat。")
     if args.permissions_config is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--permissions-config 适用于单轮对话和 --chat。")
+    if args.mcp_config is not None and (args.call_tool is not None or args.show_config or comparing):
+        parser.error("--mcp-config 适用于单轮对话和 --chat。")
 
     if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
@@ -464,17 +472,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Hook 配置错误：{exc}", file=sys.stderr)
             return 2
 
-    permissions = None
-    if args.permissions_config is not None:
-        try:
-            permissions = PermissionPolicy.load(
-                args.permissions_config,
-                tool_names=set(registry.names),
-            )
-        except PermissionConfigError as exc:
-            print(f"权限配置错误：{exc}", file=sys.stderr)
-            return 2
-
     def approve_tool(call: ToolCall) -> bool:
         if not sys.stdin.isatty():
             print(
@@ -502,6 +499,32 @@ def main(argv: list[str] | None = None) -> int:
         model = OpenAICompatibleModel(model=config.model, base_url=config.base_url)
     else:
         model = respond
+
+    mcp_client = None
+    if args.mcp_config is not None:
+        try:
+            mcp_client = MCPStdioClient(MCPServerConfig.load(args.mcp_config))
+            mcp_client.connect()
+            registered = mcp_client.register_tools(registry)
+            print(f"[MCP] 已加载 {len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
+        except (MCPConfigError, MCPError, OSError, ValueError) as exc:
+            if mcp_client is not None:
+                mcp_client.close()
+            print(f"MCP 加载失败：{exc}", file=sys.stderr)
+            return 2
+
+    permissions = None
+    if args.permissions_config is not None:
+        try:
+            permissions = PermissionPolicy.load(
+                args.permissions_config,
+                tool_names=set(registry.names),
+            )
+        except PermissionConfigError as exc:
+            if mcp_client is not None:
+                mcp_client.close()
+            print(f"权限配置错误：{exc}", file=sys.stderr)
+            return 2
 
     end_reason = None
     try:
@@ -579,5 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if hooks is not None and end_reason is not None:
             hooks.emit(HookEvent.SESSION_END, reason=end_reason)
+        if mcp_client is not None:
+            mcp_client.close()
 
     return 0
