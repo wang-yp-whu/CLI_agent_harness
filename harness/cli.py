@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
+from pathlib import Path
 
 from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
@@ -31,6 +32,7 @@ from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, save_session
 from .tools import ToolRegistry, build_default_tool_registry
+from .workspace import Workspace, WorkspaceError
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
@@ -88,12 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--session",
         metavar="PATH",
-        help="从 PATH 恢复会话，并在本次运行后保存更新后的消息。文件不存在时创建新会话。",
+        help="从 PATH 恢复会话；工作区模式下，相对路径位于 sessions 目录。",
     )
     parser.add_argument(
         "--run-log",
         metavar="PATH",
-        help="将模型与工具的运行元数据写入新的 JSONL 文件。",
+        help="将运行元数据写入 JSONL；工作区模式下，相对路径位于 logs 目录。",
     )
     parser.add_argument(
         "--hooks-config",
@@ -114,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--skills-dir",
         action="append",
         metavar="PATH",
-        help="技能目录，可重复指定；每个子目录中的 SKILL.md 都会被发现。",
+        help="技能目录，可重复指定；省略时 --skill 和 --list-skills 使用工作区技能目录。",
     )
     parser.add_argument(
         "--skill",
@@ -127,6 +129,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--list-skills",
         action="store_true",
         help="列出技能目录中发现的技能并退出。",
+    )
+    parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="指定项目工作区根目录。",
+    )
+    input_mode.add_argument(
+        "--workspace-init",
+        action="store_true",
+        help="创建工作区标准目录和配置后退出。",
+    )
+    input_mode.add_argument(
+        "--workspace-info",
+        action="store_true",
+        help="以 JSON 显示工作区布局并退出。",
     )
     parser.add_argument(
         "--show-config",
@@ -432,10 +449,27 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--mcp-config 适用于单轮对话和 --chat。")
     if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing):
         parser.error("--list-skills 不能与输入、--call-tool、--chat 或 --compare-context 一起使用。")
-    if (args.list_skills or args.skills) and args.skills_dir is None:
-        parser.error("使用 --skill 或 --list-skills 时必须同时指定 --skills-dir。")
-    if args.skills_dir is not None and (args.call_tool is not None or args.show_config or comparing):
-        parser.error("--skills-dir 适用于对话和 --list-skills。")
+    if (args.list_skills or args.skills) and args.skills_dir is None and args.workspace is None:
+        parser.error("使用 --skill 或 --list-skills 时需要 --skills-dir 或 --workspace。")
+    if (args.skills_dir is not None or args.skills or args.list_skills) and (
+        args.call_tool is not None or args.show_config or comparing
+    ):
+        parser.error("技能参数适用于对话和 --list-skills。")
+    if args.workspace_init or args.workspace_info:
+        if args.workspace is None:
+            parser.error("--workspace-init/--workspace-info 需要 --workspace。")
+        if args.show_config or any((
+            args.list_skills, args.skills, args.skills_dir, args.session is not None,
+            args.run_log is not None, args.hooks_config is not None,
+            args.permissions_config is not None, args.mcp_config is not None,
+            args.stream, args.show_context,
+        )):
+            parser.error("--workspace-init/--workspace-info 不能与其他运行操作一起使用。")
+
+    if args.session is not None and args.call_tool is not None:
+        parser.error("--session 不能与 --call-tool 一起使用。")
+    if args.tool_args is not None and args.call_tool is None:
+        parser.error("--tool-args 只能与 --call-tool 一起使用。")
 
     if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
@@ -449,24 +483,61 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(str(exc))
 
+    workspace = None
+    if args.workspace is not None:
+        try:
+            workspace = Workspace.open(args.workspace, create=args.workspace_init)
+            if args.workspace_init:
+                workspace.initialize()
+                workspace = Workspace.open(args.workspace)
+            if args.workspace_init or args.workspace_info:
+                print(json.dumps(workspace.info(), ensure_ascii=False, indent=2))
+                return 0
+        except WorkspaceError as exc:
+            print(f"工作区错误：{exc}", file=sys.stderr)
+            return 2
+
     if args.show_config:
         shown = asdict(config)
         if config.context_strategy == "budget":
             shown["context_budget"] = max_bytes
         if args.summary_model is not None:
             shown.update(summary_model=args.summary_model, summary_base_url=summary_url)
+        if workspace is not None:
+            shown["workspace"] = workspace.info()
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
 
     skill_catalog = None
     skill_names = tuple(args.skills or ())
-    if args.skills_dir is not None:
+    session_path, run_log_path = args.session, args.run_log
+    hooks_config, permissions_config, mcp_config = args.hooks_config, args.permissions_config, args.mcp_config
+    skills_dirs = tuple(args.skills_dir) if args.skills_dir is not None else None
+    workspace_relative_log = False
+    if workspace is not None:
         try:
-            skill_catalog = SkillCatalog.discover(tuple(args.skills_dir))
-        except SkillError as exc:
-            print(f"技能加载失败：{exc}", file=sys.stderr)
+            if session_path is not None:
+                session_path = workspace.resolve_session_path(session_path)
+            if run_log_path is not None:
+                workspace_relative_log = not Path(run_log_path).expanduser().is_absolute()
+                run_log_path = workspace.resolve_run_log_path(run_log_path)
+            if hooks_config is not None:
+                hooks_config = workspace.resolve_root_path(hooks_config, flag="--hooks-config")
+            if permissions_config is not None:
+                permissions_config = workspace.resolve_root_path(permissions_config, flag="--permissions-config")
+            if mcp_config is not None:
+                mcp_config = workspace.resolve_root_path(mcp_config, flag="--mcp-config")
+            if skills_dirs is not None:
+                skills_dirs = tuple(workspace.resolve_root_path(path, flag="--skills-dir") for path in skills_dirs)
+            elif args.list_skills or skill_names:
+                skills_dirs = (str(workspace.skills_dir),) if workspace.skills_dir.exists() else ()
+        except (WorkspaceError, OSError, RuntimeError) as exc:
+            print(f"工作区错误：{exc}", file=sys.stderr)
             return 2
+
+    if skills_dirs is not None:
         try:
+            skill_catalog = SkillCatalog.discover(skills_dirs)
             skill_catalog.select(skill_names)
         except SkillError as exc:
             print(f"技能加载失败：{exc}", file=sys.stderr)
@@ -477,12 +548,6 @@ def main(argv: list[str] | None = None) -> int:
                 for skill in skill_catalog.skills
             ], ensure_ascii=False, indent=2))
             return 0
-
-    if args.session is not None and args.call_tool is not None:
-        parser.error("--session 不能与 --call-tool 一起使用。")
-
-    if args.tool_args is not None and args.call_tool is None:
-        parser.error("--tool-args 只能与 --call-tool 一起使用。")
 
     registry = build_default_tool_registry()
     if args.call_tool is not None:
@@ -500,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     try:
-        session = load_session(args.session) if args.session is not None else Session()
+        session = load_session(session_path) if session_path is not None else Session()
     except SessionPersistenceError as exc:
         print(f"会话加载失败：{exc}", file=sys.stderr)
         return 2
@@ -520,10 +585,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     hooks = None
-    if args.hooks_config is not None:
+    if hooks_config is not None:
         try:
             hooks = Hooks.load(
-                args.hooks_config,
+                hooks_config,
                 tool_names={tool.name for tool in registry.definitions},
                 write_trace=lambda record: print(record, file=sys.stderr, flush=True),
             )
@@ -560,9 +625,9 @@ def main(argv: list[str] | None = None) -> int:
         model = respond
 
     mcp_client = None
-    if args.mcp_config is not None:
+    if mcp_config is not None:
         try:
-            mcp_client = MCPStdioClient(MCPServerConfig.load(args.mcp_config))
+            mcp_client = MCPStdioClient(MCPServerConfig.load(mcp_config))
             mcp_client.connect()
             registered = mcp_client.register_tools(registry)
             print(f"[MCP] 已加载 {len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
@@ -573,10 +638,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     permissions = None
-    if args.permissions_config is not None:
+    if permissions_config is not None:
         try:
             permissions = PermissionPolicy.load(
-                args.permissions_config,
+                permissions_config,
                 tool_names=set(registry.names),
             )
         except PermissionConfigError as exc:
@@ -587,13 +652,18 @@ def main(argv: list[str] | None = None) -> int:
 
     end_reason = None
     try:
+        if workspace_relative_log and run_log_path is not None:
+            try:
+                Path(run_log_path).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise RunLogError(f"无法创建工作区日志目录（{exc}）。") from exc
         log_context = (
             open_run_log(
-                args.run_log,
-                session_path=args.session,
+                run_log_path,
+                session_path=session_path,
                 warn=lambda message: print(message, file=sys.stderr),
             )
-            if args.run_log is not None else nullcontext()
+            if run_log_path is not None else nullcontext()
         )
         with log_context as run_log:
             end_reason = "error"
@@ -608,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
                     provider=config.provider,
                     run_log=run_log,
                     stream=args.stream,
-                    session_path=args.session,
+                    session_path=session_path,
                     hooks=hooks,
                     permissions=permissions,
                     approve_tool=approve_tool,
@@ -641,8 +711,8 @@ def main(argv: list[str] | None = None) -> int:
                     skill_names=skill_names,
                 )
             finally:
-                if args.session is not None:
-                    save_session(session, args.session)
+                if session_path is not None:
+                    save_session(session, session_path)
             end_reason = result.stop_reason
             return 0 if result.completed else 1
     except KeyboardInterrupt:
