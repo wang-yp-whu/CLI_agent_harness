@@ -9,7 +9,7 @@ from typing import Literal
 from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext, split_turns
 from .hooks import HookEvent, Hooks
 from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
-from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
+from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .tools import ToolRegistry
 
 
@@ -25,11 +25,11 @@ class CheckpointError(ValueError):
     """The saved turn cannot safely continue."""
 
 
-def has_resumable_turn(session: Session) -> bool:
-    """A turn can continue only at a model-call boundary."""
+def pending_tools(session: Session) -> tuple[ToolCall, ...]:
+    """Validate the latest turn and return its unresolved calls in execution order."""
     messages = session.messages
     if not messages:
-        return False
+        return ()
     try:
         turn = split_turns(messages)[-1]
     except ValueError as exc:
@@ -44,15 +44,27 @@ def has_resumable_turn(session: Session) -> bool:
         if not reply.tool_calls:
             if cursor != len(turn):
                 raise CheckpointError("最终答复后存在意外消息。")
-            return False
-        for call in reply.tool_calls:
+            return ()
+        for index, call in enumerate(reply.tool_calls):
             if cursor == len(turn):
-                raise CheckpointError("有工具请求缺少已保存的结果，执行状态未知。请先核对外部状态；不会自动重跑。")
+                return reply.tool_calls[index:]
             result = turn[cursor]
             if not isinstance(result, ToolResultMessage) or result.tool_call_id != call.id:
                 raise CheckpointError("工具结果与请求不匹配，无法安全恢复。")
             cursor += 1
-    return True
+    return ()
+
+
+def has_resumable_turn(session: Session) -> bool:
+    """A turn can continue only at a model-call boundary."""
+    if pending_tools(session):
+        raise CheckpointError(
+            "有工具请求缺少已保存的结果，执行状态未知。请用 --pending-tools 查看，核对后用 "
+            "--resolve-tool 记录结果；不会自动重跑。"
+        )
+    return bool(session.messages) and not (
+        isinstance(session.messages[-1], AssistantMessage) and not session.messages[-1].tool_calls
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +130,12 @@ class AgentLoop:
             if not resume:
                 checkpoint()
             for round_number in range(1, self.max_rounds + 1):
-                definitions = self.tools.definitions
+                definitions = tuple(
+                    definition for definition in self.tools.definitions
+                    if self.permissions is None or self.permissions.check(
+                        ToolCall("definition", definition.name, {}),
+                    ).action is not PermissionAction.DENY
+                )
                 context = self.strategy.assemble(
                     session.messages, system_prompt=self.system_prompt, tools=definitions,
                 )
