@@ -22,6 +22,7 @@ from .context_strategies import (
 )
 from .fake_model import respond
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
+from .hooks import HookConfigError, HookEvent, Hooks
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
@@ -90,6 +91,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-log",
         metavar="PATH",
         help="将模型与工具的运行元数据写入新的 JSONL 文件。",
+    )
+    parser.add_argument(
+        "--hooks-config",
+        metavar="PATH",
+        help="为单轮对话或 --chat 加载 Hook JSON 配置。",
     )
     parser.add_argument(
         "--show-config",
@@ -229,7 +235,10 @@ def reply_to_user(
     provider: str = "fake",
     run_log: JsonlRunLog | None = None,
     stream: bool = False,
+    hooks: Hooks | None = None,
 ) -> AgentRunResult:
+    if hooks is not None:
+        hooks.emit(HookEvent.USER_INPUT)
     session.append(UserMessage(prompt))
 
     def observe_context(context: ModelContext, _round_number: int) -> None:
@@ -243,8 +252,8 @@ def reply_to_user(
             log_event(event, fields)
         if stream and event in {"tool_start", "tool_end"}:
             name = fields["tool"] or "未知工具"
-            status = "执行中" if event == "tool_start" else {
-                "ok": "完成", "error": "失败", "cancelled": "已取消",
+            status = "处理中" if event == "tool_start" else {
+                "ok": "完成", "error": "失败", "cancelled": "已取消", "blocked": "已拦截",
             }[fields["status"]]
             print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
 
@@ -253,6 +262,7 @@ def reply_to_user(
         tools=tools,
         strategy=strategy,
         max_rounds=max_rounds,
+        hooks=hooks,
     ).run(
         session,
         on_context=observe_context,
@@ -263,7 +273,7 @@ def reply_to_user(
         print(result.final_message.content, flush=True)
     elif not result.completed:
         print(
-            f"未完成：达到 --max-rounds={max_rounds}，工具已执行但尚未生成最终答复。",
+            f"未完成：达到 --max-rounds={max_rounds}，尚未生成最终答复。",
             file=sys.stderr,
         )
     return result
@@ -281,6 +291,7 @@ def chat(
     provider: str = "fake",
     run_log: JsonlRunLog | None = None,
     stream: bool = False,
+    hooks: Hooks | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -303,6 +314,7 @@ def chat(
                     provider=provider,
                     run_log=run_log,
                     stream=stream,
+                    hooks=hooks,
                 )
             finally:
                 if session_path is not None:
@@ -357,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.run_log is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--run-log 适用于单轮对话和 --chat。")
+
+    if args.hooks_config is not None and (args.call_tool is not None or args.show_config or comparing):
+        parser.error("--hooks-config 适用于单轮对话和 --chat。")
 
     if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
@@ -420,6 +435,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
+    hooks = None
+    if args.hooks_config is not None:
+        try:
+            hooks = Hooks.load(
+                args.hooks_config,
+                tool_names={tool.name for tool in registry.definitions},
+                write_trace=lambda record: print(record, file=sys.stderr, flush=True),
+            )
+        except HookConfigError as exc:
+            print(f"Hook 配置错误：{exc}", file=sys.stderr)
+            return 2
+
     strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
     model: Model
     if config.provider == "deepseek":
@@ -432,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         model = respond
 
+    end_reason = None
     try:
         log_context = (
             open_run_log(
@@ -442,8 +470,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.run_log is not None else nullcontext()
         )
         with log_context as run_log:
+            end_reason = "error"
             if args.chat:
-                return chat(
+                code = chat(
                     session,
                     strategy=strategy,
                     show_context=args.show_context,
@@ -454,10 +483,14 @@ def main(argv: list[str] | None = None) -> int:
                     run_log=run_log,
                     stream=args.stream,
                     session_path=args.session,
+                    hooks=hooks,
                 )
+                end_reason = "eof"
+                return code
             prompt = read_prompt(args.prompt)
             if not prompt:
                 print("错误：输入不能为空。", file=sys.stderr)
+                end_reason = "empty_input"
                 return 2
             try:
                 result = reply_to_user(
@@ -471,12 +504,16 @@ def main(argv: list[str] | None = None) -> int:
                     provider=config.provider,
                     run_log=run_log,
                     stream=args.stream,
+                    hooks=hooks,
                 )
             finally:
                 if args.session is not None:
                     save_session(session, args.session)
+            end_reason = result.stop_reason
             return 0 if result.completed else 1
     except KeyboardInterrupt:
+        if end_reason is not None:
+            end_reason = "cancelled"
         print("\n已取消。", file=sys.stderr)
         return 130
     except RunLogError as exc:
@@ -491,5 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, UnicodeError, SessionPersistenceError) as exc:
         print(f"错误：标准输入或输出或会话文件读写失败（{exc}）。", file=sys.stderr)
         return 1
+    finally:
+        if hooks is not None and end_reason is not None:
+            hooks.emit(HookEvent.SESSION_END, reason=end_reason)
 
     return 0
