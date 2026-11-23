@@ -20,6 +20,8 @@ from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, Use
 
 DEFAULT_REQUEST_TIMEOUT = 120
 
+type UsageObserver = Callable[[int | None, int | None], None]
+
 
 class ModelAdapterError(RuntimeError):
     """A model request failed or returned an invalid response."""
@@ -28,7 +30,10 @@ class ModelAdapterError(RuntimeError):
 class OpenAICompatibleModel:
     """Translate harness messages to and from OpenAI Chat Completions JSON."""
 
-    def __init__(self, *, model: str, base_url: str, timeout: int = DEFAULT_REQUEST_TIMEOUT) -> None:
+    def __init__(
+        self, *, model: str, base_url: str, timeout: int = DEFAULT_REQUEST_TIMEOUT,
+        on_usage: UsageObserver | None = None,
+    ) -> None:
         if not model.strip():
             raise ValueError("模型名称不能为空。")
         if timeout < 1:
@@ -37,31 +42,63 @@ class OpenAICompatibleModel:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.on_usage = on_usage
+        self._stream_usage_supported = True
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
-        with self._open_response(self._build_request(context)) as response:
-            body = response.read()
+        response_data = None
         try:
-            response_data = json.loads(
-                body.decode("utf-8"),
-                parse_constant=_reject_json_constant,
-            )
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from exc
-        return self.parse_response(response_data)
+            with self._open_response(self._build_request(context)) as response:
+                body = response.read()
+            try:
+                response_data = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from exc
+            return self.parse_response(response_data)
+        finally:
+            self._record_usage(response_data)
 
     def stream(self, context: ModelContext, on_text: Callable[[str], None]) -> AssistantMessage:
         """Emit text deltas while building one assistant message for the loop."""
-        with self._open_response(self._build_request(context, stream=True)) as response:
+        message = None
+        include_usage = self.on_usage is not None and self._stream_usage_supported
+        try:
             try:
-                message = read_chat_stream(response, on_text)
+                message = self._read_stream(context, on_text, include_usage=include_usage)
+            except ModelAdapterError as exc:
+                # Retry only when the server rejected the optional field before streaming.
+                cause = exc.__cause__
+                if not (include_usage and isinstance(cause, HTTPError) and cause.code in (400, 422)
+                        and re.search(r"stream_options|include_usage", str(exc), re.IGNORECASE)):
+                    raise
+                self._stream_usage_supported = False
+                message = self._read_stream(context, on_text, include_usage=False)
+            return self._parse_message(message)
+        finally:
+            self._record_usage(message)
+
+    def _read_stream(
+        self, context: ModelContext, on_text: Callable[[str], None], *, include_usage: bool,
+    ) -> dict[str, Any]:
+        with self._open_response(self._build_request(context, stream=True, include_usage=include_usage)) as response:
+            try:
+                return read_chat_stream(response, on_text)
             except ChatStreamError as exc:
                 raise ModelAdapterError(str(exc)) from None
-        return self._parse_message(message)
 
-    def _build_request(self, context: ModelContext, *, stream: bool = False) -> Request:
+    def _record_usage(self, response: object) -> None:
+        if self.on_usage is None:
+            return
+        usage = response.get("usage") if isinstance(response, dict) else None
+        self.on_usage(_token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens"))
+
+    def _build_request(
+        self, context: ModelContext, *, stream: bool = False, include_usage: bool = False,
+    ) -> Request:
         payload = self.build_payload(context, model=self.model)
         payload["stream"] = stream
+        if stream and include_usage:
+            payload["stream_options"] = {"include_usage": True}
         return Request(
             self._endpoint_url(),
             data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
@@ -231,8 +268,8 @@ class _NoRedirect(HTTPRedirectHandler):
 class LocalSummaryModel(OpenAICompatibleModel):
     """Use a loopback OpenAI-compatible server for the explicitly selected summary model."""
 
-    def __init__(self, *, model: str, base_url: str) -> None:
-        super().__init__(model=model, base_url=base_url)
+    def __init__(self, *, model: str, base_url: str, on_usage: UsageObserver | None = None) -> None:
+        super().__init__(model=model, base_url=base_url, on_usage=on_usage)
         if urlsplit(base_url).hostname not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("--summary-base-url 必须使用 localhost、127.0.0.1 或 [::1]。")
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
@@ -244,8 +281,8 @@ class LocalSummaryModel(OpenAICompatibleModel):
 class DeepSeekModel(OpenAICompatibleModel):
     """Use authenticated, non-thinking Chat Completions at DeepSeek's official endpoint."""
 
-    def __init__(self, *, model: str, api_key: str) -> None:
-        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL)
+    def __init__(self, *, model: str, api_key: str, on_usage: UsageObserver | None = None) -> None:
+        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL, on_usage=on_usage)
         if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
             raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
         self._api_key = api_key
@@ -260,8 +297,10 @@ class DeepSeekModel(OpenAICompatibleModel):
         payload["thinking"] = {"type": "disabled"}
         return payload
 
-    def _build_request(self, context: ModelContext, *, stream: bool = False) -> Request:
-        request = super()._build_request(context, stream=stream)
+    def _build_request(
+        self, context: ModelContext, *, stream: bool = False, include_usage: bool = False,
+    ) -> Request:
+        request = super()._build_request(context, stream=stream, include_usage=include_usage)
         request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         return request
 
@@ -280,6 +319,11 @@ class DeepSeekModel(OpenAICompatibleModel):
             raise ModelAdapterError(f"DeepSeek API 返回 HTTP {exc.code}。{hints.get(exc.code, '')}") from None
         except (OSError, HTTPException):
             raise ModelAdapterError("DeepSeek API 通信失败，请检查网络、代理或 TLS 配置。") from None
+
+
+def _token_count(usage: object, key: str) -> int | None:
+    value = usage.get(key) if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
 
 
 def _summary_text(summary: HistorySummary) -> str:

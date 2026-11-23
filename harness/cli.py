@@ -6,11 +6,12 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
-from dataclasses import asdict
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 
 from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
@@ -40,6 +41,42 @@ from .workspace import Workspace, WorkspaceError
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
 
 type RetrieveReferences = Callable[[str], tuple[RetrievedReference, ...]]
+
+
+@dataclass
+class TurnUsage:
+    enabled: bool = True
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reported: int = 0
+    missing: int = 0
+
+    def record(self, input_tokens: int | None, output_tokens: int | None) -> None:
+        if input_tokens is None or output_tokens is None:
+            self.missing += 1
+            return
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+        self.reported += 1
+
+    @contextmanager
+    def report(self) -> Iterator[None]:
+        if not self.enabled:
+            yield
+            return
+        self.input_tokens = self.output_tokens = self.reported = self.missing = 0
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            elapsed = perf_counter() - start
+            detail = "Token 用量未报告"
+            if self.reported:
+                total = self.input_tokens + self.output_tokens
+                detail = f"Token 输入 {self.input_tokens} · 输出 {self.output_tokens} · 合计 {total}"
+            if self.missing:
+                detail += f"（{self.missing} 次模型请求未报告完整用量）"
+            print(f"[本轮] 耗时 {elapsed:.2f} 秒 · {detail}", file=sys.stderr, flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -197,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--show-context",
         action="store_true",
         help="对话时将上下文写入标准错误。对比模式下在 JSON 报告中包含完整上下文。",
+    )
+    parser.add_argument(
+        "--no-turn-stats",
+        action="store_true",
+        help="关闭每轮耗时与 Token 统计，适用于需要单独解析 --show-context 输出的脚本。",
     )
     parser.add_argument(
         "--stream",
@@ -381,6 +423,7 @@ def chat(
     tools: ToolRegistry,
     max_rounds: int,
     model: Model,
+    turn_usage: TurnUsage,
     session_path: str | None = None,
     provider: str = "fake",
     run_log: JsonlRunLog | None = None,
@@ -401,25 +444,26 @@ def chat(
         if not line:
             return 0 if all_turns_completed else 1
         if prompt := line.strip():
-            result = reply_to_user(
-                session,
-                prompt,
-                strategy=strategy,
-                show_context=show_context,
-                tools=tools,
-                max_rounds=max_rounds,
-                model=model,
-                provider=provider,
-                run_log=run_log,
-                stream=stream,
-                hooks=hooks,
-                permissions=permissions,
-                approve_tool=approve_tool,
-                skill_catalog=skill_catalog,
-                skill_names=skill_names,
-                session_path=session_path,
-                retrieve=retrieve,
-            )
+            with turn_usage.report():
+                result = reply_to_user(
+                    session,
+                    prompt,
+                    strategy=strategy,
+                    show_context=show_context,
+                    tools=tools,
+                    max_rounds=max_rounds,
+                    model=model,
+                    provider=provider,
+                    run_log=run_log,
+                    stream=stream,
+                    hooks=hooks,
+                    permissions=permissions,
+                    approve_tool=approve_tool,
+                    skill_catalog=skill_catalog,
+                    skill_names=skill_names,
+                    session_path=session_path,
+                    retrieve=retrieve,
+                )
             if session_path is not None and not result.completed:
                 return 1
             all_turns_completed = all_turns_completed and result.completed
@@ -519,11 +563,15 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--stream 适用于单轮对话和 --chat。")
 
     max_bytes = args.context_budget if args.context_budget is not None else DEFAULT_CONTEXT_BUDGET
+    turn_usage = TurnUsage(enabled=not args.no_turn_stats)
+    on_usage = turn_usage.record if turn_usage.enabled else None
     summarizer: HistorySummarizer = ExtractiveHistorySummarizer()
     if args.summary_model is not None:
         summary_url = args.summary_base_url if args.summary_base_url is not None else DEFAULT_MODEL_BASE_URL
         try:
-            summarizer = ModelHistorySummarizer(LocalSummaryModel(model=args.summary_model, base_url=summary_url))
+            summarizer = ModelHistorySummarizer(LocalSummaryModel(
+                model=args.summary_model, base_url=summary_url, on_usage=on_usage,
+            ))
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -684,11 +732,13 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     model: Model
     if config.provider == "deepseek":
         try:
-            model = DeepSeekModel(model=config.model, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip())
+            model = DeepSeekModel(
+                model=config.model, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(), on_usage=on_usage,
+            )
         except ValueError as exc:
             parser.error(str(exc))
     elif config.provider == "openai-compatible":
-        model = OpenAICompatibleModel(model=config.model, base_url=config.base_url)
+        model = OpenAICompatibleModel(model=config.model, base_url=config.base_url, on_usage=on_usage)
     else:
         model = respond
 
@@ -743,6 +793,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     tools=registry,
                     max_rounds=config.max_rounds,
                     model=model,
+                    turn_usage=turn_usage,
                     provider=config.provider,
                     run_log=run_log,
                     stream=args.stream,
@@ -761,25 +812,26 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 print("错误：输入不能为空。", file=sys.stderr)
                 end_reason = "empty_input"
                 return 2
-            result = reply_to_user(
-                session,
-                prompt,
-                strategy=strategy,
-                show_context=args.show_context,
-                tools=registry,
-                max_rounds=config.max_rounds,
-                model=model,
-                provider=config.provider,
-                run_log=run_log,
-                stream=args.stream,
-                hooks=hooks,
-                permissions=permissions,
-                approve_tool=approve_tool,
-                skill_catalog=skill_catalog,
-                skill_names=skill_names,
-                session_path=session_path,
-                retrieve=retrieve,
-            )
+            with turn_usage.report():
+                result = reply_to_user(
+                    session,
+                    prompt,
+                    strategy=strategy,
+                    show_context=args.show_context,
+                    tools=registry,
+                    max_rounds=config.max_rounds,
+                    model=model,
+                    provider=config.provider,
+                    run_log=run_log,
+                    stream=args.stream,
+                    hooks=hooks,
+                    permissions=permissions,
+                    approve_tool=approve_tool,
+                    skill_catalog=skill_catalog,
+                    skill_names=skill_names,
+                    session_path=session_path,
+                    retrieve=retrieve,
+                )
             end_reason = result.stop_reason
             return 0 if result.completed else 1
     except KeyboardInterrupt:
