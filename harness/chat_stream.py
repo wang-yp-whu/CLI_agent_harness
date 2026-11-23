@@ -117,6 +117,8 @@ def read_chat_stream(
 
         reason = choice.get("finish_reason")
         if reason is not None:
+            if reason == "length":
+                raise ChatStreamError("模型达到生成上限，未完整回复；检查点不会保存半截答复。")
             if reason not in ("stop", "tool_calls"):
                 raise ChatStreamError("模型未完整生成流式回复。")
             if reason == "tool_calls" and not calls:
