@@ -167,7 +167,9 @@ class AgentLoop:
                                         tool_call_id=call.id, content=content, is_error=is_error,
                                     )
                                     status = "denied"
-                                elif permission is not None and permission.action is PermissionAction.APPROVE:
+                                elif self.tools.requires_approval(call.name) or (
+                                    permission is not None and permission.action is PermissionAction.APPROVE
+                                ):
                                     approved = self.approve_tool(call) if self.approve_tool else False
                                     if not approved:
                                         content, is_error = denied_tool_result(call, "审批未通过：用户未批准。")

@@ -24,6 +24,7 @@ from .context_strategies import (
     ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_retrieved_references,
 )
 from .fake_model import respond
+from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
@@ -94,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     input_mode.add_argument(
         "--call-tool",
         metavar="NAME",
-        help="直接执行一个内置工具（add、text_stats、sort_numbers）。",
+        help="直接执行一个内置工具。文件工具需要 --workspace 和 --file-tools。",
     )
     input_mode.add_argument(
         "--chat",
@@ -180,6 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace",
         metavar="PATH",
         help="指定项目工作区根目录。",
+    )
+    parser.add_argument(
+        "--file-tools",
+        action="store_true",
+        help="启用工作区内的文本文件工具。需要 --workspace，写入需要审批。",
     )
     parser.add_argument(
         "--retrieve-sessions",
@@ -469,6 +475,20 @@ def chat(
             all_turns_completed = all_turns_completed and result.completed
 
 
+def approve_tool(call: ToolCall) -> bool:
+    if not sys.stdin.isatty():
+        print(f"[审批] 工具 {call.name} 需要交互式终端确认。", file=sys.stderr, flush=True)
+        return False
+    arguments = json.dumps(call.arguments, ensure_ascii=False)
+    preview = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in arguments)
+    print(f"[审批] {call.name}({preview})，允许？[y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input()
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes", "是", "允许"}
+
+
 def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
     try:
         arguments = json.loads(raw_arguments)
@@ -476,7 +496,11 @@ def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
         print(f"错误：--tool-args 不是有效 JSON（{exc.msg}，第 {exc.lineno} 行第 {exc.colno} 列）。", file=sys.stderr)
         return 2
 
-    result = registry.execute(ToolCall(id="cli-manual-call", name=name, arguments=arguments))
+    call = ToolCall(id="cli-manual-call", name=name, arguments=arguments)
+    if registry.requires_approval(name) and not approve_tool(call):
+        print(f"工具错误：审批未通过，{name} 未执行。", file=sys.stderr)
+        return 2
+    result = registry.execute(call)
     if result.is_error:
         print(f"工具错误：{result.content}", file=sys.stderr)
         return 2
@@ -538,6 +562,10 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         args.call_tool is not None or args.show_config or comparing
     ):
         parser.error("技能参数适用于对话和 --list-skills。")
+    if args.file_tools and (
+        args.workspace is None or args.workspace_init or args.workspace_info or args.list_skills
+    ):
+        parser.error("--file-tools 需要 --workspace，适用于对话、--resume、--compare-context 或 --call-tool。")
     if args.retrieve_sessions and (
         args.workspace is None or args.show_config or args.list_skills or args.call_tool is not None
         or args.workspace_init or args.workspace_info
@@ -597,6 +625,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown.update(summary_model=args.summary_model, summary_base_url=summary_url)
         if workspace is not None:
             shown["workspace"] = workspace.info()
+        if args.file_tools:
+            shown["file_tools"] = True
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
 
@@ -642,6 +672,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 0
 
     registry = build_default_tool_registry()
+    if args.file_tools:
+        assert workspace is not None
+        register_file_tools(registry, workspace)
     if args.call_tool is not None:
         try:
             return call_tool(
@@ -711,22 +744,6 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         except HookConfigError as exc:
             print(f"Hook 配置错误：{exc}", file=sys.stderr)
             return 2
-
-    def approve_tool(call: ToolCall) -> bool:
-        if not sys.stdin.isatty():
-            print(
-                f"[审批] 工具 {call.name} 需要审批，但当前不是交互式终端，默认拒绝。",
-                file=sys.stderr,
-                flush=True,
-            )
-            return False
-        try:
-            answer = input(
-                f"[审批] 模型请求调用 {call.name}({json.dumps(call.arguments, ensure_ascii=False)})，允许？[y/N] "
-            )
-        except EOFError:
-            return False
-        return answer.strip().lower() in {"y", "yes", "是", "允许"}
 
     strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
     model: Model

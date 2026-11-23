@@ -22,6 +22,7 @@ class ToolDefinition:
 class RegisteredTool:
     definition: ToolDefinition
     handler: ToolHandler
+    requires_approval: bool = False
 
 
 class ToolRegistry:
@@ -38,7 +39,7 @@ class ToolRegistry:
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool.definition for tool in self._tools.values())
 
-    def register(self, definition: ToolDefinition, handler: ToolHandler) -> None:
+    def register(self, definition: ToolDefinition, handler: ToolHandler, *, requires_approval: bool = False) -> None:
         if not definition.name or definition.name.strip() != definition.name:
             raise ValueError("工具名称必须是非空且不含首尾空格的字符串。")
         if definition.name in self._tools:
@@ -46,7 +47,11 @@ class ToolRegistry:
         self._validate_schema(definition.parameters, path=f"工具 {definition.name} 参数 schema")
         if definition.parameters.get("type") != "object":
             raise ValueError("工具参数 schema 的顶层 type 必须是 object。")
-        self._tools[definition.name] = RegisteredTool(definition, handler)
+        self._tools[definition.name] = RegisteredTool(definition, handler, requires_approval)
+
+    def requires_approval(self, name: str) -> bool:
+        tool = self._tools.get(name)
+        return tool is not None and tool.requires_approval
 
     def execute(self, call: ToolCall) -> ToolResultMessage:
         tool = self._tools.get(call.name)
