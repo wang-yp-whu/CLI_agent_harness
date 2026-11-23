@@ -32,7 +32,7 @@ class OpenAICompatibleModel:
 
     def __init__(
         self, *, model: str, base_url: str, timeout: int = DEFAULT_REQUEST_TIMEOUT,
-        on_usage: UsageObserver | None = None,
+        on_usage: UsageObserver | None = None, max_output_tokens: int | None = None,
     ) -> None:
         if not model.strip():
             raise ValueError("模型名称不能为空。")
@@ -43,6 +43,7 @@ class OpenAICompatibleModel:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.on_usage = on_usage
+        self.max_output_tokens = max_output_tokens
         self._stream_usage_supported = True
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
@@ -97,6 +98,8 @@ class OpenAICompatibleModel:
     ) -> Request:
         payload = self.build_payload(context, model=self.model)
         payload["stream"] = stream
+        if self.max_output_tokens is not None:
+            payload["max_tokens"] = self.max_output_tokens
         if stream and include_usage:
             payload["stream_options"] = {"include_usage": True}
         return Request(
@@ -210,6 +213,11 @@ class OpenAICompatibleModel:
         choices = value.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ModelAdapterError("模型响应缺少 choices[0]。")
+        reason = choices[0].get("finish_reason")
+        if reason == "length":
+            raise ModelAdapterError("模型达到生成上限，未完整回复；检查点不会保存半截答复。")
+        if reason not in (None, "stop", "tool_calls"):
+            raise ModelAdapterError("模型未完整生成回复。")
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ModelAdapterError("模型响应缺少 choices[0].message。")
@@ -281,8 +289,11 @@ class LocalSummaryModel(OpenAICompatibleModel):
 class DeepSeekModel(OpenAICompatibleModel):
     """Use authenticated, non-thinking Chat Completions at DeepSeek's official endpoint."""
 
-    def __init__(self, *, model: str, api_key: str, on_usage: UsageObserver | None = None) -> None:
-        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL, on_usage=on_usage)
+    def __init__(
+        self, *, model: str, api_key: str, on_usage: UsageObserver | None = None,
+        max_output_tokens: int | None = None,
+    ) -> None:
+        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL, on_usage=on_usage, max_output_tokens=max_output_tokens)
         if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
             raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
         self._api_key = api_key

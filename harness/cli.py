@@ -37,6 +37,7 @@ from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, Use
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
 from .skills import SkillCatalog, SkillError
 from .tools import ToolRegistry, build_default_tool_registry
+from .token_budget import BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
 
 
@@ -226,6 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BYTES",
         help=f"budget 策略的输入 JSON 字节上限（默认 {DEFAULT_CONTEXT_BUDGET}）。",
     )
+    parser.add_argument("--context-window", type=int, metavar="TOKENS",
+                        help="启用请求预算；应与模型服务配置的窗口一致。")
+    parser.add_argument("--reserve-output-tokens", type=int, metavar="TOKENS",
+                        help="预留生成空间并限制生成长度，默认 1024；需要 --context-window。")
     parser.add_argument(
         "--summary-model",
         type=str.strip,
@@ -296,6 +301,7 @@ def _compare_contexts(
     include_context: bool,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     references: tuple[RetrievedReference, ...] = (),
+    token_budget: TokenBudget | None = None,
 ) -> None:
     messages = (*session.messages, UserMessage(prompt))
     prior_turns = sum(isinstance(message, UserMessage) for message in session.messages)
@@ -305,11 +311,18 @@ def _compare_contexts(
         row: dict[str, object] = {"strategy": name}
         try:
             context = strategy.assemble(messages, system_prompt=system_prompt, tools=tools.definitions)
+            if token_budget is not None:
+                context, stats = token_budget.fit(context)
+                row["token_budget"] = stats
         except ContextBudgetError as exc:
             row.update(error=str(exc), minimum_bytes=exc.required)
+        except TokenBudgetError as exc:
+            row.update(error=str(exc))
         else:
             retained = len(context.recent_turns)
             omitted = context.history_summary.omitted_turns if context.history_summary else prior_turns - retained
+            if token_budget is not None:
+                omitted += stats["dropped_turns"] if context.history_summary is not None else 0
             row.update(
                 input_bytes=len(context_input_json(context)),
                 retained_turns=retained,
@@ -369,6 +382,7 @@ def reply_to_user(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     session_path: str | None = None,
     retrieve: RetrieveReferences | None = None,
+    token_budget: TokenBudget | None = None,
 ) -> AgentRunResult:
     if prompt is not None and hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
@@ -396,6 +410,18 @@ def reply_to_user(
             save_session(current, session_path)
 
     log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
+
+    if token_budget is not None:
+        def report_budget(stats: dict[str, int | bool]) -> None:
+            print(f"[预算] 输入估算 {stats['estimated_before']} → {stats['estimated_input']} / "
+                  f"{stats['input_limit']} tokens · 生成预留 {stats['reserved_output']} · "
+                  f"移除历史 {stats['dropped_turns']} 轮、摘要 {int(stats['dropped_summary'])}、"
+                  f"参考 {stats['dropped_references']} 条 · 裁剪工具结果 {stats['clipped_results']} 条",
+                  file=sys.stderr)
+            if log_event is not None:
+                log_event("context_budget", stats)
+
+        strategy = BudgetedContext(strategy, token_budget, report_budget)
 
     def observe_event(event: str, fields: RunFields) -> None:
         if log_event is not None:
@@ -457,6 +483,7 @@ def chat(
     skill_names: tuple[str, ...] = (),
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     retrieve: RetrieveReferences | None = None,
+    token_budget: TokenBudget | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -487,6 +514,7 @@ def chat(
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
+                    token_budget=token_budget,
                 )
             if session_path is not None and not result.completed:
                 return 1
@@ -548,6 +576,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error(str(exc))
 
     comparing = args.compare_context is not None
+    token_budget = None
+    if args.context_window is not None:
+        if args.call_tool is not None or args.workspace_init or args.workspace_info or args.list_skills:
+            parser.error("--context-window 适用于模型请求、上下文对比或 --show-config。")
+        try:
+            token_budget = TokenBudget(args.context_window, 1024 if args.reserve_output_tokens is None
+                                       else args.reserve_output_tokens)
+        except TokenBudgetError as exc:
+            parser.error(str(exc))
+    elif args.reserve_output_tokens is not None:
+        parser.error("--reserve-output-tokens 需要 --context-window。")
     if args.resume and (args.session is None or args.show_config or args.list_skills):
         parser.error("--resume 需要 --session，且不能与 --show-config 或 --list-skills 一起使用。")
     if comparing and (args.show_config or not args.compare_context.strip()):
@@ -611,6 +650,14 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     max_bytes = args.context_budget if args.context_budget is not None else DEFAULT_CONTEXT_BUDGET
     turn_usage = TurnUsage(enabled=not args.no_turn_stats)
     on_usage = turn_usage.record if turn_usage.enabled else None
+
+    def report_request_usage(input_tokens: int | None, output_tokens: int | None) -> None:
+        turn_usage.record(input_tokens, output_tokens)
+        if token_budget is not None:
+            print(f"[请求] 实报 Token 输入 {input_tokens if input_tokens is not None else '未知'} · "
+                  f"输出 {output_tokens if output_tokens is not None else '未知'}", file=sys.stderr)
+
+    request_usage = report_request_usage if turn_usage.enabled else None
     summarizer: HistorySummarizer = ExtractiveHistorySummarizer()
     if args.summary_model is not None:
         summary_url = args.summary_base_url if args.summary_base_url is not None else DEFAULT_MODEL_BASE_URL
@@ -637,6 +684,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     if args.show_config:
         shown = asdict(config)
+        if token_budget is not None:
+            shown.update(context_window=token_budget.window, reserve_output_tokens=token_budget.output)
         if config.context_strategy == "budget":
             shown["context_budget"] = max_bytes
         if args.summary_model is not None:
@@ -747,6 +796,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 session, prompt, tools=registry, max_bytes=max_bytes,
                 summarizer=summarizer, include_context=args.show_context, system_prompt=system_prompt,
                 references=retrieve(prompt) if retrieve is not None else (),
+                token_budget=token_budget,
             )
         except KeyboardInterrupt:
             print("\n已取消。", file=sys.stderr)
@@ -769,16 +819,19 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 2
 
     strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
+    output_limit = token_budget.output if token_budget is not None else None
     model: Model
     if config.provider == "deepseek":
         try:
             model = DeepSeekModel(
-                model=config.model, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(), on_usage=on_usage,
+                model=config.model, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+                on_usage=request_usage, max_output_tokens=output_limit,
             )
         except ValueError as exc:
             parser.error(str(exc))
     elif config.provider == "openai-compatible":
-        model = OpenAICompatibleModel(model=config.model, base_url=config.base_url, on_usage=on_usage)
+        model = OpenAICompatibleModel(model=config.model, base_url=config.base_url,
+                                      on_usage=request_usage, max_output_tokens=output_limit)
     else:
         model = respond
 
@@ -845,6 +898,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     skill_names=skill_names,
                     system_prompt=system_prompt,
                     retrieve=retrieve,
+                    token_budget=token_budget,
                 )
                 end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
                 return code
@@ -873,6 +927,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
+                    token_budget=token_budget,
                 )
             end_reason = result.stop_reason
             return 0 if result.completed else 1
@@ -887,7 +942,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
-    except (ContextBudgetError, HistorySummaryError) as exc:
+    except (ContextBudgetError, TokenBudgetError, HistorySummaryError) as exc:
         print(f"上下文组装失败：{exc}", file=sys.stderr)
         return 1
     except ModelAdapterError as exc:
