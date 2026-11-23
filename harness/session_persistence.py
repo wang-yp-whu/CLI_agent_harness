@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,35 @@ SESSION_FORMAT_VERSION = 1
 
 class SessionPersistenceError(ValueError):
     """A session file is missing, malformed, or uses an unsupported format."""
+
+
+@contextmanager
+def lock_session(path: str | os.PathLike[str]) -> Iterator[None]:
+    """Keep a stable lock inode across atomic replacements of the session."""
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise SessionPersistenceError("会话写入需要支持 fcntl 的系统（例如 macOS 或 Linux）。") from exc
+
+    target = Path(path).expanduser()
+    lock_path = target.with_name(f".{target.name}.harness.lock")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise SessionPersistenceError(f"无法打开会话锁 {lock_path}：{_reason(exc)}") from exc
+
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SessionPersistenceError(f"会话文件 {target} 正被另一个进程使用。") from exc
+        except OSError as exc:
+            raise SessionPersistenceError(f"无法锁定会话文件 {target}：{_reason(exc)}") from exc
+        yield
+    finally:
+        # Closing releases the lock even if another writer immediately opens the file.
+        os.close(descriptor)
 
 
 def load_session(path: str | os.PathLike[str]) -> Session:

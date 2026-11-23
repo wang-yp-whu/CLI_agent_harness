@@ -7,11 +7,11 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
-from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields
+from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import (
     DEFAULT_CONTEXT_STRATEGY, ContextStrategy, HistorySummarizer, ModelContext,
@@ -30,7 +30,7 @@ from .permissions import PermissionConfigError, PermissionPolicy
 from .skills import SkillCatalog, SkillError
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
-from .session_persistence import SessionPersistenceError, load_session, save_session
+from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
 from .tools import ToolRegistry, build_default_tool_registry
 from .workspace import Workspace, WorkspaceError
 
@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PROMPT",
         help="用同一会话和输入对比所有上下文策略，以 JSON 输出。",
     )
+    input_mode.add_argument(
+        "--resume",
+        action="store_true",
+        help="从 --session 中恢复最近一个未完成的回合。",
+    )
     parser.add_argument(
         "--provider",
         choices=("fake", "openai-compatible", "deepseek"),
@@ -90,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--session",
         metavar="PATH",
-        help="从 PATH 恢复会话；工作区模式下，相对路径位于 sessions 目录。",
+        help="从 PATH 恢复并保存检查点；--resume 继续最近未完成回合。工作区模式下，相对路径位于 sessions 目录。",
     )
     parser.add_argument(
         "--run-log",
@@ -273,7 +278,7 @@ def _stream_to_stdout(model: Model) -> Model:
 
 def reply_to_user(
     session: Session,
-    prompt: str,
+    prompt: str | None,
     *,
     strategy: ContextStrategy,
     show_context: bool,
@@ -288,10 +293,12 @@ def reply_to_user(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    session_path: str | None = None,
 ) -> AgentRunResult:
-    if hooks is not None:
+    if prompt is not None and hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
-    session.append(UserMessage(prompt))
+    if prompt is not None:
+        session.append(UserMessage(prompt))
     active_skills = skill_catalog.select(skill_names) if skill_catalog is not None else ()
     if active_skills:
         print(
@@ -303,6 +310,10 @@ def reply_to_user(
     def observe_context(context: ModelContext, _round_number: int) -> None:
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=context_json_fields), file=sys.stderr)
+
+    def save_checkpoint(current: Session) -> None:
+        if session_path is not None:
+            save_session(current, session_path)
 
     log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
 
@@ -330,6 +341,8 @@ def reply_to_user(
         session,
         on_context=observe_context,
         on_event=observe_event if stream or log_event is not None else None,
+        on_checkpoint=save_checkpoint if session_path is not None else None,
+        resume=prompt is None,
     )
     if result.completed and not stream:
         assert result.final_message is not None
@@ -339,6 +352,8 @@ def reply_to_user(
             f"未完成：达到 --max-rounds={max_rounds}，尚未生成最终答复。",
             file=sys.stderr,
         )
+        if session_path is not None:
+            print("已保存检查点，可用 --session PATH --resume 继续。", file=sys.stderr)
     return result
 
 
@@ -369,27 +384,26 @@ def chat(
         if not line:
             return 0 if all_turns_completed else 1
         if prompt := line.strip():
-            try:
-                result = reply_to_user(
-                    session,
-                    prompt,
-                    strategy=strategy,
-                    show_context=show_context,
-                    tools=tools,
-                    max_rounds=max_rounds,
-                    model=model,
-                    provider=provider,
-                    run_log=run_log,
-                    stream=stream,
-                    hooks=hooks,
-                    permissions=permissions,
-                    approve_tool=approve_tool,
-                    skill_catalog=skill_catalog,
-                    skill_names=skill_names,
-                )
-            finally:
-                if session_path is not None:
-                    save_session(session, session_path)
+            result = reply_to_user(
+                session,
+                prompt,
+                strategy=strategy,
+                show_context=show_context,
+                tools=tools,
+                max_rounds=max_rounds,
+                model=model,
+                provider=provider,
+                run_log=run_log,
+                stream=stream,
+                hooks=hooks,
+                permissions=permissions,
+                approve_tool=approve_tool,
+                skill_catalog=skill_catalog,
+                skill_names=skill_names,
+                session_path=session_path,
+            )
+            if session_path is not None and not result.completed:
+                return 1
             all_turns_completed = all_turns_completed and result.completed
 
 
@@ -410,6 +424,11 @@ def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
+    with ExitStack() as resources:
+        return _main(argv, resources)
+
+
+def _main(argv: list[str] | None, resources: ExitStack) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -425,6 +444,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     comparing = args.compare_context is not None
+    if args.resume and (args.session is None or args.show_config or args.list_skills):
+        parser.error("--resume 需要 --session，且不能与 --show-config 或 --list-skills 一起使用。")
     if comparing and (args.show_config or not args.compare_context.strip()):
         parser.error("--compare-context 需要非空输入，且不能与 --show-config 一起使用。")
     if args.context_budget is not None and (
@@ -565,8 +586,25 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     try:
+        if session_path is not None and not comparing:
+            target = Path(session_path).expanduser().resolve()
+            if not session_path.strip() or target.is_dir() or target.name.casefold().endswith(".harness.lock"):
+                raise SessionPersistenceError("--session 需要一个会话文件路径，且不能使用 .harness.lock 后缀。")
+            if args.resume and not target.exists():
+                raise CheckpointError("没有可恢复的未完成回合。")
+            session_path = str(target)
+            resources.enter_context(lock_session(session_path))
         session = load_session(session_path) if session_path is not None else Session()
-    except SessionPersistenceError as exc:
+        if session_path is not None and not comparing:
+            resumable = has_resumable_turn(session)
+            if args.resume and not resumable:
+                raise CheckpointError("没有可恢复的未完成回合。")
+            if not args.resume and resumable:
+                raise CheckpointError("最近一轮尚未完成。请用 --session PATH --resume 继续，或指定新会话文件。")
+    except CheckpointError as exc:
+        print(f"检查点错误：{exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"会话加载失败：{exc}", file=sys.stderr)
         return 2
 
@@ -685,34 +723,31 @@ def main(argv: list[str] | None = None) -> int:
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
                 )
-                end_reason = "eof"
+                end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
                 return code
-            prompt = read_prompt(args.prompt)
-            if not prompt:
+            prompt = None if args.resume else read_prompt(args.prompt)
+            if prompt == "":
                 print("错误：输入不能为空。", file=sys.stderr)
                 end_reason = "empty_input"
                 return 2
-            try:
-                result = reply_to_user(
-                    session,
-                    prompt,
-                    strategy=strategy,
-                    show_context=args.show_context,
-                    tools=registry,
-                    max_rounds=config.max_rounds,
-                    model=model,
-                    provider=config.provider,
-                    run_log=run_log,
-                    stream=args.stream,
-                    hooks=hooks,
-                    permissions=permissions,
-                    approve_tool=approve_tool,
-                    skill_catalog=skill_catalog,
-                    skill_names=skill_names,
-                )
-            finally:
-                if session_path is not None:
-                    save_session(session, session_path)
+            result = reply_to_user(
+                session,
+                prompt,
+                strategy=strategy,
+                show_context=args.show_context,
+                tools=registry,
+                max_rounds=config.max_rounds,
+                model=model,
+                provider=config.provider,
+                run_log=run_log,
+                stream=args.stream,
+                hooks=hooks,
+                permissions=permissions,
+                approve_tool=approve_tool,
+                skill_catalog=skill_catalog,
+                skill_names=skill_names,
+                session_path=session_path,
+            )
             end_reason = result.stop_reason
             return 0 if result.completed else 1
     except KeyboardInterrupt:
@@ -720,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
             end_reason = "cancelled"
         print("\n已取消。", file=sys.stderr)
         return 130
+    except CheckpointError as exc:
+        print(f"检查点错误：{exc}", file=sys.stderr)
+        return 2
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
