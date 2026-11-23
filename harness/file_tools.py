@@ -23,7 +23,12 @@ _TEMP_PREFIX = ".harness-write-"
 
 class WorkspaceFiles:
     def __init__(self, workspace: Workspace) -> None:
+        if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+            raise OSError("文件工具需要支持目录文件描述符和 O_NOFOLLOW 的系统（例如 macOS 或 Linux）。")
         self.root = workspace.root
+        self.directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with self._open_root() as descriptor:
+            self.root_identity = _identity(os.fstat(descriptor))
         self.protected = [(".harness",)]
         for directory in (workspace.session_dir, workspace.run_log_dir):
             parts = directory.relative_to(self.root).parts
@@ -52,17 +57,22 @@ class WorkspaceFiles:
         return parts
 
     @contextmanager
-    def _directory(self, parts: tuple[str, ...]) -> Iterator[int]:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        descriptor = os.open(self.root, flags)
-        try:
-            for part in parts:
-                folder = os.open(part, flags, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = folder
+    def _open_root(self) -> Iterator[int]:
+        # Walk the canonical path too, so a replaced ancestor cannot redirect the root.
+        anchor, *parts = self.root.parts
+        with _walk_directories(os.open(anchor, self.directory_flags), parts, self.directory_flags) as descriptor:
             yield descriptor
-        finally:
-            os.close(descriptor)
+
+    @contextmanager
+    def _directory(self, parts: tuple[str, ...]) -> Iterator[int]:
+        with self._open_root() as root:
+            if _identity(os.fstat(root)) != self.root_identity:
+                raise ValueError("工作区根目录已变更，请重新启动 CLI 确认工作区。")
+            with _walk_directories(os.dup(root), parts, self.directory_flags) as descriptor:
+                yield descriptor
+
+    def _location(self, parts: tuple[str, ...]) -> dict[str, str]:
+        return {"path": _display(parts), "absolute_path": str(self.root.joinpath(*parts))}
 
     def list_dir(self, args: dict[str, JSONValue]) -> JSONValue:
         parts = self._path(args.get("path", "."), directory=True)
@@ -81,7 +91,7 @@ class WorkspaceFiles:
         items.sort(key=lambda item: item["name"])
         stop = offset + LIST_PAGE_SIZE
         return {
-            "path": _display(parts), "entries": items[offset:stop],
+            **self._location(parts), "entries": items[offset:stop],
             "next_offset": stop if stop < len(items) else None,
         }
 
@@ -106,7 +116,7 @@ class WorkspaceFiles:
             if remaining == 0:
                 break
         return {
-            "path": _display(parts), "start_line": first, "content": "".join(output),
+            **self._location(parts), "start_line": first, "content": "".join(output),
             "next_line": first + visited if first + visited <= len(lines) else None,
             "line_truncated": clipped_line,
         }
@@ -136,8 +146,7 @@ class WorkspaceFiles:
                             if depth >= SEARCH_DEPTH:
                                 truncated = True
                                 continue
-                            child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                            dir_fd=descriptor)
+                            child = os.open(entry.name, self.directory_flags, dir_fd=descriptor)
                             try:
                                 scan(child, relative, depth + 1)
                             finally:
@@ -161,14 +170,14 @@ class WorkspaceFiles:
 
         with self._directory(start) as descriptor:
             scan(descriptor, start, 0)
-        return {"matches": matches, "truncated": truncated}
+        return {"workspace_root": str(self.root), "matches": matches, "truncated": truncated}
 
     def create_file(self, args: dict[str, JSONValue]) -> JSONValue:
         parts = self._path(args["path"])
         content = _encode_text(args["content"])
         with self._directory(parts[:-1]) as descriptor:
             _publish(descriptor, parts[-1], content)
-        return {"path": _display(parts), "created": True, "bytes": len(content)}
+        return {**self._location(parts), "created": True, "bytes": len(content)}
 
     def edit_file(self, args: dict[str, JSONValue]) -> JSONValue:
         parts = self._path(args["path"])
@@ -184,7 +193,24 @@ class WorkspaceFiles:
                 raise ValueError("old_text 在文件中匹配多处，请提供更长的原文片段。")
             content = _encode_text(text[:index] + new + text[index + len(old):])
             _publish(descriptor, parts[-1], content, original=original)
-        return {"path": _display(parts), "replacements": 1, "bytes": len(content)}
+        return {**self._location(parts), "replacements": 1, "bytes": len(content)}
+
+
+@contextmanager
+def _walk_directories(descriptor: int, parts: list[str] | tuple[str, ...], flags: int) -> Iterator[int]:
+    """Walk from an owned directory descriptor without following symlinks."""
+    try:
+        for part in parts:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
 
 
 def _display(parts: tuple[str, ...]) -> str:
