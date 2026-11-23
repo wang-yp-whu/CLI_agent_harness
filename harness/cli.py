@@ -24,6 +24,7 @@ from .fake_model import respond
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
+from .permissions import PermissionConfigError, PermissionPolicy
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, save_session
@@ -96,6 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--hooks-config",
         metavar="PATH",
         help="为单轮对话或 --chat 加载 Hook JSON 配置。",
+    )
+    parser.add_argument(
+        "--permissions-config",
+        metavar="PATH",
+        help="为单轮对话或 --chat 加载工具权限 JSON 配置。",
     )
     parser.add_argument(
         "--show-config",
@@ -236,6 +242,8 @@ def reply_to_user(
     run_log: JsonlRunLog | None = None,
     stream: bool = False,
     hooks: Hooks | None = None,
+    permissions: PermissionPolicy | None = None,
+    approve_tool: Callable[[ToolCall], bool] | None = None,
 ) -> AgentRunResult:
     if hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
@@ -254,6 +262,7 @@ def reply_to_user(
             name = fields["tool"] or "未知工具"
             status = "处理中" if event == "tool_start" else {
                 "ok": "完成", "error": "失败", "cancelled": "已取消", "blocked": "已拦截",
+                "denied": "权限拒绝", "approval_denied": "审批拒绝",
             }[fields["status"]]
             print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
 
@@ -263,6 +272,8 @@ def reply_to_user(
         strategy=strategy,
         max_rounds=max_rounds,
         hooks=hooks,
+        permissions=permissions,
+        approve_tool=approve_tool,
     ).run(
         session,
         on_context=observe_context,
@@ -292,6 +303,8 @@ def chat(
     run_log: JsonlRunLog | None = None,
     stream: bool = False,
     hooks: Hooks | None = None,
+    permissions: PermissionPolicy | None = None,
+    approve_tool: Callable[[ToolCall], bool] | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -315,6 +328,8 @@ def chat(
                     run_log=run_log,
                     stream=stream,
                     hooks=hooks,
+                    permissions=permissions,
+                    approve_tool=approve_tool,
                 )
             finally:
                 if session_path is not None:
@@ -372,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.hooks_config is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--hooks-config 适用于单轮对话和 --chat。")
+    if args.permissions_config is not None and (args.call_tool is not None or args.show_config or comparing):
+        parser.error("--permissions-config 适用于单轮对话和 --chat。")
 
     if args.stream and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
@@ -447,6 +464,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Hook 配置错误：{exc}", file=sys.stderr)
             return 2
 
+    permissions = None
+    if args.permissions_config is not None:
+        try:
+            permissions = PermissionPolicy.load(
+                args.permissions_config,
+                tool_names=set(registry.names),
+            )
+        except PermissionConfigError as exc:
+            print(f"权限配置错误：{exc}", file=sys.stderr)
+            return 2
+
+    def approve_tool(call: ToolCall) -> bool:
+        if not sys.stdin.isatty():
+            print(
+                f"[审批] 工具 {call.name} 需要审批，但当前不是交互式终端，默认拒绝。",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        try:
+            answer = input(
+                f"[审批] 模型请求调用 {call.name}({json.dumps(call.arguments, ensure_ascii=False)})，允许？[y/N] "
+            )
+        except EOFError:
+            return False
+        return answer.strip().lower() in {"y", "yes", "是", "允许"}
+
     strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
     model: Model
     if config.provider == "deepseek":
@@ -484,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
                     stream=args.stream,
                     session_path=args.session,
                     hooks=hooks,
+                    permissions=permissions,
+                    approve_tool=approve_tool,
                 )
                 end_reason = "eof"
                 return code
@@ -505,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
                     run_log=run_log,
                     stream=args.stream,
                     hooks=hooks,
+                    permissions=permissions,
+                    approve_tool=approve_tool,
                 )
             finally:
                 if args.session is not None:
