@@ -7,7 +7,8 @@ from time import perf_counter
 from typing import Literal
 
 from .context import ContextStrategy, ModelContext
-from .session import AssistantMessage, Session, UserMessage
+from .hooks import HookEvent, Hooks
+from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
 from .tools import ToolRegistry
 
 
@@ -40,6 +41,7 @@ class AgentLoop:
     tools: ToolRegistry
     strategy: ContextStrategy
     max_rounds: int = 8
+    hooks: Hooks | None = None
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
@@ -85,18 +87,36 @@ class AgentLoop:
                     return AgentRunResult("final_answer", model_calls, tool_calls, reply)
 
                 # Unknown names originate from the model and may contain arbitrary text.
-                registered_names = {tool.name for tool in definitions} if on_event is not None else set()
+                registered_names = {tool.name for tool in definitions}
                 for call in reply.tool_calls:
                     tool_calls += 1
+                    tool_name = call.name if call.name in registered_names else None
                     fields: RunFields = {
                         "round": round_number,
                         "index": tool_calls,
-                        "tool": call.name if call.name in registered_names else None,
+                        "tool": tool_name,
                     }
                     with _observe_call(on_event, "tool", fields) as outcome:
-                        tool_result = self.tools.execute(call)
-                        outcome["is_error"] = tool_result.is_error
-                        session.append(tool_result)
+                        status = "error"
+                        try:
+                            if self.hooks is not None and not self.hooks.before_tool(tool_name):
+                                tool_result = ToolResultMessage(
+                                    tool_call_id=call.id,
+                                    content=f"工具 {tool_name} 已被 Hook 拦截。",
+                                    is_error=True,
+                                )
+                                status = "blocked"
+                            else:
+                                tool_result = self.tools.execute(call)
+                                status = "error" if tool_result.is_error else "ok"
+                            outcome.update(is_error=tool_result.is_error, status=status)
+                            session.append(tool_result)
+                        except KeyboardInterrupt:
+                            status = "cancelled"
+                            raise
+                        finally:
+                            if self.hooks is not None:
+                                self.hooks.emit(HookEvent.POST_TOOL, tool=tool_name, status=status)
 
             stop_reason = "max_rounds"
             return AgentRunResult("max_rounds", model_calls, tool_calls, None)
@@ -126,7 +146,7 @@ def _observe_call(observer: RunObserver | None, kind: str, fields: RunFields) ->
     status = "error"
     try:
         yield outcome
-        status = "error" if outcome.get("is_error") else "ok"
+        status = outcome.get("status", "ok")
     except KeyboardInterrupt:
         status = "cancelled"
         raise
