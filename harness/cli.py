@@ -16,7 +16,8 @@ from time import perf_counter
 from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import (
-    DEFAULT_CONTEXT_STRATEGY, ContextStrategy, HistorySummarizer, ModelContext, RetrievedReference,
+    DEFAULT_CONTEXT_STRATEGY, DEFAULT_SYSTEM_PROMPT, ContextStrategy, HistorySummarizer, ModelContext,
+    RetrievedReference,
     context_input_json, context_json_fields,
 )
 from .context_strategies import (
@@ -272,6 +273,19 @@ def _select_strategy(name: str, max_bytes: int, summarizer: HistorySummarizer) -
     return context_strategies.create(name)
 
 
+def _workspace_system_prompt(workspace: Workspace | None, *, file_tools: bool) -> str:
+    if workspace is None:
+        return DEFAULT_SYSTEM_PROMPT
+    root = json.dumps(str(workspace.root), ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
+    prompt = (
+        f"{DEFAULT_SYSTEM_PROMPT}\n\n当前工作区的绝对路径（JSON 字符串）：{root}。"
+        "用户询问工作区或工作区内文件的位置时，请给出绝对路径。"
+    )
+    if file_tools:
+        prompt += "文件工具以此工作区为根目录。报告工具操作的文件位置时，请使用结果中的 absolute_path。"
+    return prompt
+
+
 def _compare_contexts(
     session: Session,
     prompt: str,
@@ -280,6 +294,7 @@ def _compare_contexts(
     max_bytes: int,
     summarizer: HistorySummarizer,
     include_context: bool,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     references: tuple[RetrievedReference, ...] = (),
 ) -> None:
     messages = (*session.messages, UserMessage(prompt))
@@ -289,7 +304,7 @@ def _compare_contexts(
         strategy = with_retrieved_references(_select_strategy(name, max_bytes, summarizer), references)
         row: dict[str, object] = {"strategy": name}
         try:
-            context = strategy.assemble(messages, tools=tools.definitions)
+            context = strategy.assemble(messages, system_prompt=system_prompt, tools=tools.definitions)
         except ContextBudgetError as exc:
             row.update(error=str(exc), minimum_bytes=exc.required)
         else:
@@ -351,6 +366,7 @@ def reply_to_user(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     session_path: str | None = None,
     retrieve: RetrieveReferences | None = None,
 ) -> AgentRunResult:
@@ -400,7 +416,7 @@ def reply_to_user(
         hooks=hooks,
         permissions=permissions,
         approve_tool=approve_tool,
-        system_prompt=SkillCatalog.system_prompt(active_skills),
+        system_prompt=SkillCatalog.system_prompt(active_skills, base=system_prompt),
     ).run(
         session,
         on_context=observe_context,
@@ -439,6 +455,7 @@ def chat(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     retrieve: RetrieveReferences | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
@@ -467,6 +484,7 @@ def chat(
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
                 )
@@ -671,10 +689,15 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             ], ensure_ascii=False, indent=2))
             return 0
 
+    system_prompt = _workspace_system_prompt(workspace, file_tools=args.file_tools)
     registry = build_default_tool_registry()
     if args.file_tools:
         assert workspace is not None
-        register_file_tools(registry, workspace)
+        try:
+            register_file_tools(registry, workspace)
+        except OSError as exc:
+            print(f"工作区文件工具初始化失败：{exc}", file=sys.stderr)
+            return 2
     if args.call_tool is not None:
         try:
             return call_tool(
@@ -722,7 +745,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             prompt = args.compare_context.strip()
             _compare_contexts(
                 session, prompt, tools=registry, max_bytes=max_bytes,
-                summarizer=summarizer, include_context=args.show_context,
+                summarizer=summarizer, include_context=args.show_context, system_prompt=system_prompt,
                 references=retrieve(prompt) if retrieve is not None else (),
             )
         except KeyboardInterrupt:
@@ -820,6 +843,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    system_prompt=system_prompt,
                     retrieve=retrieve,
                 )
                 end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
@@ -846,6 +870,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
                 )
