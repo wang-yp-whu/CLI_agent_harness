@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
-from .context import ContextStrategy, ModelContext
+from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext
 from .hooks import HookEvent, Hooks
 from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
 from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
@@ -45,6 +45,7 @@ class AgentLoop:
     hooks: Hooks | None = None
     permissions: PermissionPolicy | None = None
     approve_tool: ApprovalCallback | None = None
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
@@ -72,7 +73,9 @@ class AgentLoop:
         try:
             for round_number in range(1, self.max_rounds + 1):
                 definitions = self.tools.definitions
-                context = self.strategy.assemble(session.messages, tools=definitions)
+                context = self.strategy.assemble(
+                    session.messages, system_prompt=self.system_prompt, tools=definitions,
+                )
                 if on_context is not None:
                     on_context(context, round_number)
 
