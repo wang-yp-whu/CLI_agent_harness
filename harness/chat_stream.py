@@ -71,6 +71,7 @@ def read_chat_stream(
     content: list[str] = []
     calls: dict[int, _ToolDelta] = {}
     finished = False
+    usage = None
 
     for data in _event_data(lines):
         if data == b"[DONE]":
@@ -81,6 +82,7 @@ def read_chat_stream(
             return {
                 "content": "".join(content),
                 "tool_calls": [calls[index].build() for index in sorted(calls)],
+                **({"usage": usage} if usage is not None else {}),
             }
 
         try:
@@ -91,6 +93,8 @@ def read_chat_stream(
             raise ChatStreamError("流式响应的 data 必须是 JSON object。")
         if chunk.get("error") is not None:
             raise ChatStreamError("模型服务返回了流式错误事件。")
+        if chunk.get("usage") is not None:
+            usage = chunk["usage"]
         choices = chunk.get("choices")
         if choices == []:  # Usage-only event.
             continue
