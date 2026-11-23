@@ -9,17 +9,18 @@ import sys
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 
 from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import (
-    DEFAULT_CONTEXT_STRATEGY, ContextStrategy, HistorySummarizer, ModelContext,
+    DEFAULT_CONTEXT_STRATEGY, ContextStrategy, HistorySummarizer, ModelContext, RetrievedReference,
     context_input_json, context_json_fields,
 )
 from .context_strategies import (
     DEFAULT_CONTEXT_BUDGET, BudgetHistoryStrategy, ContextBudgetError,
-    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies,
+    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_retrieved_references,
 )
 from .fake_model import respond
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
@@ -27,15 +28,18 @@ from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import PermissionConfigError, PermissionPolicy
-from .skills import SkillCatalog, SkillError
+from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
+from .skills import SkillCatalog, SkillError
 from .tools import ToolRegistry, build_default_tool_registry
 from .workspace import Workspace, WorkspaceError
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
+
+type RetrieveReferences = Callable[[str], tuple[RetrievedReference, ...]]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,6 +144,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="指定项目工作区根目录。",
     )
+    parser.add_argument(
+        "--retrieve-sessions",
+        action="store_true",
+        help="检索其他工作区会话的相关用户消息，并作为参考资料发给当前模型。需要 --workspace。",
+    )
     input_mode.add_argument(
         "--workspace-init",
         action="store_true",
@@ -223,12 +232,13 @@ def _compare_contexts(
     max_bytes: int,
     summarizer: HistorySummarizer,
     include_context: bool,
+    references: tuple[RetrievedReference, ...] = (),
 ) -> None:
     messages = (*session.messages, UserMessage(prompt))
     prior_turns = sum(isinstance(message, UserMessage) for message in session.messages)
     reports = []
     for name in context_strategies.names:
-        strategy = _select_strategy(name, max_bytes, summarizer)
+        strategy = with_retrieved_references(_select_strategy(name, max_bytes, summarizer), references)
         row: dict[str, object] = {"strategy": name}
         try:
             context = strategy.assemble(messages, tools=tools.definitions)
@@ -294,11 +304,17 @@ def reply_to_user(
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
     session_path: str | None = None,
+    retrieve: RetrieveReferences | None = None,
 ) -> AgentRunResult:
     if prompt is not None and hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
     if prompt is not None:
         session.append(UserMessage(prompt))
+    if retrieve is not None:
+        query = prompt if prompt is not None else next(
+            message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
+        )
+        strategy = with_retrieved_references(strategy, retrieve(query))
     active_skills = skill_catalog.select(skill_names) if skill_catalog is not None else ()
     if active_skills:
         print(
@@ -374,6 +390,7 @@ def chat(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    retrieve: RetrieveReferences | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -401,6 +418,7 @@ def chat(
                 skill_catalog=skill_catalog,
                 skill_names=skill_names,
                 session_path=session_path,
+                retrieve=retrieve,
             )
             if session_path is not None and not result.completed:
                 return 1
@@ -476,6 +494,11 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         args.call_tool is not None or args.show_config or comparing
     ):
         parser.error("技能参数适用于对话和 --list-skills。")
+    if args.retrieve_sessions and (
+        args.workspace is None or args.show_config or args.list_skills or args.call_tool is not None
+        or args.workspace_init or args.workspace_info
+    ):
+        parser.error("--retrieve-sessions 需要 --workspace，适用于对话、--resume 或 --compare-context。")
     if args.workspace_init or args.workspace_info:
         if args.workspace is None:
             parser.error("--workspace-init/--workspace-info 需要 --workspace。")
@@ -608,11 +631,18 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         print(f"会话加载失败：{exc}", file=sys.stderr)
         return 2
 
+    retrieve: RetrieveReferences | None = None
+    if args.retrieve_sessions:
+        assert workspace is not None
+        retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path)
+
     if comparing:
         try:
+            prompt = args.compare_context.strip()
             _compare_contexts(
-                session, args.compare_context.strip(), tools=registry, max_bytes=max_bytes,
+                session, prompt, tools=registry, max_bytes=max_bytes,
                 summarizer=summarizer, include_context=args.show_context,
+                references=retrieve(prompt) if retrieve is not None else (),
             )
         except KeyboardInterrupt:
             print("\n已取消。", file=sys.stderr)
@@ -722,6 +752,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    retrieve=retrieve,
                 )
                 end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
                 return code
@@ -747,6 +778,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 skill_catalog=skill_catalog,
                 skill_names=skill_names,
                 session_path=session_path,
+                retrieve=retrieve,
             )
             end_reason = result.stop_reason
             return 0 if result.completed else 1

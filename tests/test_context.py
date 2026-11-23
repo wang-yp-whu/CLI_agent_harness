@@ -12,14 +12,18 @@ from harness.context import (
     TOOL_OUTPUT_LIMIT,
     HistorySummary,
     ModelContext,
+    RetrievedReference,
     Turn,
+    context_input_json,
 )
 from harness.context_strategies import (
+    BudgetHistoryStrategy,
     ContextStrategyRegistry,
     ExtractiveHistorySummarizer,
     FullHistoryStrategy,
     RecentTurnsStrategy,
     assemble_context,
+    with_retrieved_references,
 )
 from harness.session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 from harness.tools import ToolDefinition
@@ -39,6 +43,23 @@ class AssembleContextTests(unittest.TestCase):
         self.assertIsNone(context.history_summary)
         self.assertEqual(context.recent_turns, ())
         self.assertEqual(context.current_turn, (UserMessage("你好"),))
+
+    def test_budget_prioritizes_current_turn_and_counts_references(self) -> None:
+        prompt = UserMessage("报表格式？")
+        references = (RetrievedReference("a.json", 'Markdown\n"表格"'), RetrievedReference("b.json", "乙" * 400))
+        summarizer = ExtractiveHistorySummarizer()
+        base = BudgetHistoryStrategy(summarizer)
+        bare_size = len(context_input_json(base.assemble((prompt,))))
+        first_size = len(context_input_json(with_retrieved_references(base, references[:1]).assemble((prompt,))))
+        messages = (*user_turn("早期内容" * 400), prompt)
+
+        for size, expected in ((bare_size, ()), (first_size, references[:1])):
+            with self.subTest(size=size):
+                strategy = with_retrieved_references(BudgetHistoryStrategy(summarizer, size), references)
+                result = strategy.assemble(messages)
+                self.assertEqual(result.current_turn, (prompt,))
+                self.assertEqual(result.retrieved_references, expected)
+                self.assertLessEqual(len(context_input_json(result)), size)
 
     def test_keeps_five_complete_prior_turns_and_separates_current_turn(self) -> None:
         turns = [user_turn(f"第 {index} 轮") for index in range(1, 8)]

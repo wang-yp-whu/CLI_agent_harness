@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from harness.config import DEFAULT_MODEL_BASE_URL, RuntimeConfig
-from harness.context import HistorySummary, ModelContext, TurnExcerpt
+from harness.context import HistorySummary, ModelContext, RetrievedReference, TurnExcerpt
 from harness.model_adapter import ModelAdapterError, OpenAICompatibleModel
 from harness.session import AssistantMessage, ToolCall, ToolResultMessage, UserMessage
 from harness.tools import ToolDefinition
@@ -41,6 +41,7 @@ class OpenAICompatibleModelTests(unittest.TestCase):
             ),
             recent_turns=((UserMessage("之前问题"), AssistantMessage("之前回答")),),
             current_turn=(UserMessage("当前问题"),),
+            retrieved_references=(RetrievedReference("preferences.json", '报表格式：\n"Markdown"'),),
         )
 
         payload = OpenAICompatibleModel.build_payload(context, model="local-qwen")
@@ -51,8 +52,13 @@ class OpenAICompatibleModelTests(unittest.TestCase):
         self.assertEqual(payload["messages"][1]["role"], "user")
         self.assertIn("早期问题", payload["messages"][1]["content"])
         self.assertIn("2 个回合已省略", payload["messages"][1]["content"])
+        reference_message = payload["messages"][2]
+        self.assertEqual(reference_message["role"], "user")
+        self.assertEqual(json.loads(reference_message["content"].split("\n", 1)[1]), [
+            {"source": "preferences.json", "excerpt": '报表格式：\n"Markdown"'},
+        ])
         self.assertEqual(
-            payload["messages"][2:],
+            payload["messages"][3:],
             [
                 {"role": "user", "content": "之前问题"},
                 {"role": "assistant", "content": "之前回答"},

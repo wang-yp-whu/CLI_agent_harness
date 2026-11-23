@@ -48,12 +48,19 @@ def lock_session(path: str | os.PathLike[str]) -> Iterator[None]:
         os.close(descriptor)
 
 
-def load_session(path: str | os.PathLike[str]) -> Session:
+def load_session(path: str | os.PathLike[str], *, max_bytes: int | None = None) -> Session:
     """Load a session from a versioned JSON document."""
     session_path = Path(path).expanduser()
     try:
-        with session_path.open("r", encoding="utf-8") as handle:
-            value = json.load(handle, parse_constant=_reject_json_constant)
+        if max_bytes is None:
+            with session_path.open("r", encoding="utf-8") as handle:
+                value = json.load(handle, parse_constant=_reject_json_constant)
+        else:
+            with session_path.open("rb") as handle:
+                raw = handle.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError(f"会话文件超过 {max_bytes} 字节。")
+            value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except FileNotFoundError:
         return Session()
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:

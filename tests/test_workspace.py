@@ -3,12 +3,16 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from harness.cli import main
+from harness.retrieval import MAX_SESSION_BYTES
+from harness.session import AssistantMessage, Session, UserMessage
+from harness.session_persistence import save_session
 from harness.workspace import Workspace, WorkspaceError
 
 
@@ -75,6 +79,47 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(main(["--workspace", str(root), "--session", "link/chat.json", "hello"]), 2)
             self.assertIn("--session", errors.getvalue())
             self.assertFalse((outside / "chat.json").exists())
+
+    def test_compare_retrieves_only_other_workspace_session_user_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            session_dir = Workspace.open(str(root)).session_dir
+
+            def save(path: Path, text: str, reply: str = "已记录") -> None:
+                session = Session()
+                session.append(UserMessage(text))
+                session.append(AssistantMessage(reply))
+                save_session(session, path)
+
+            save(session_dir / "nested/preferences.json", "报表格式偏好：Markdown")
+            current = session_dir / "current.json"
+            save(current, "报表格式应排除当前会话")
+            os.link(current, session_dir / "current-alias.json")
+            save(session_dir / "unrelated.json", "你好", "报表格式来自模型，应排除")
+            outside = root / "outside"
+            save(outside / "outside.json", "报表格式来自会话目录外，应排除")
+            (session_dir / "link-dir").symlink_to(outside, target_is_directory=True)
+            (session_dir / "link.json").symlink_to(outside / "outside.json")
+            (session_dir / "broken.json").write_text("{", encoding="utf-8")
+            (session_dir / "oversized.json").write_bytes(
+                (session_dir / "nested/preferences.json").read_bytes() + b" " * MAX_SESSION_BYTES
+            )
+            arguments = [
+                "--workspace", str(root), "--session", "current.json",
+                "--compare-context", "报表格式是什么？", "--show-context",
+            ]
+            for extra in ([], ["--retrieve-sessions"]):
+                with contextlib.redirect_stdout(output := io.StringIO()):
+                    self.assertEqual(main([*arguments, *extra]), 0)
+                for row in json.loads(output.getvalue())["strategies"]:
+                    context = row["context"]
+                    if extra:
+                        self.assertEqual(context["retrieved_references"], [{
+                            "source": "nested/preferences.json", "excerpt": "报表格式偏好：Markdown",
+                        }])
+                    else:
+                        self.assertNotIn("retrieved_references", context)
+            self.assertFalse(current.with_name(".current.json.harness.lock").exists())
 
     def test_cli_workspace_init_info_and_skills(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
