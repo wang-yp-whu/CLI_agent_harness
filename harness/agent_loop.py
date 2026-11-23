@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
-from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext
+from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext, split_turns
 from .hooks import HookEvent, Hooks
 from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
 from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
@@ -17,7 +17,42 @@ Model = Callable[[ModelContext], AssistantMessage]
 ContextObserver = Callable[[ModelContext, int], None]
 RunFields = dict[str, str | int | bool | None]
 RunObserver = Callable[[str, RunFields], None]
+CheckpointWriter = Callable[[Session], None]
 StopReason = Literal["final_answer", "max_rounds"]
+
+
+class CheckpointError(ValueError):
+    """The saved turn cannot safely continue."""
+
+
+def has_resumable_turn(session: Session) -> bool:
+    """A turn can continue only at a model-call boundary."""
+    messages = session.messages
+    if not messages:
+        return False
+    try:
+        turn = split_turns(messages)[-1]
+    except ValueError as exc:
+        raise CheckpointError(str(exc)) from exc
+
+    cursor = 1
+    while cursor < len(turn):
+        reply = turn[cursor]
+        cursor += 1
+        if not isinstance(reply, AssistantMessage):
+            raise CheckpointError("最近一轮的消息顺序无效。")
+        if not reply.tool_calls:
+            if cursor != len(turn):
+                raise CheckpointError("最终答复后存在意外消息。")
+            return False
+        for call in reply.tool_calls:
+            if cursor == len(turn):
+                raise CheckpointError("有工具请求缺少已保存的结果，执行状态未知。请先核对外部状态；不会自动重跑。")
+            result = turn[cursor]
+            if not isinstance(result, ToolResultMessage) or result.tool_call_id != call.id:
+                raise CheckpointError("工具结果与请求不匹配，无法安全恢复。")
+            cursor += 1
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,10 +92,19 @@ class AgentLoop:
         *,
         on_context: ContextObserver | None = None,
         on_event: RunObserver | None = None,
+        on_checkpoint: CheckpointWriter | None = None,
+        resume: bool = False,
     ) -> AgentRunResult:
         """Run the current user turn until a final assistant message or limit."""
-        if not session.messages or not isinstance(session.messages[-1], UserMessage):
+        if resume:
+            if not has_resumable_turn(session):
+                raise CheckpointError("没有可恢复的未完成回合。")
+        elif not session.messages or not isinstance(session.messages[-1], UserMessage):
             raise ValueError("Agent Loop 必须从一条新的用户消息开始。")
+
+        def checkpoint() -> None:
+            if on_checkpoint is not None:
+                on_checkpoint(session)
 
         def emit(event: str, **fields: str | int | bool | None) -> None:
             if on_event is not None:
@@ -69,8 +113,10 @@ class AgentLoop:
         model_calls = tool_calls = 0
         stop_reason = "error"
         started = perf_counter()
-        emit("run_start", max_rounds=self.max_rounds)
+        emit("run_start", max_rounds=self.max_rounds, resumed=resume)
         try:
+            if not resume:
+                checkpoint()
             for round_number in range(1, self.max_rounds + 1):
                 definitions = self.tools.definitions
                 context = self.strategy.assemble(
@@ -87,6 +133,7 @@ class AgentLoop:
                         raise TypeError("模型必须返回 AssistantMessage。")
                 stop_reason = "error"
                 session.append(reply)
+                checkpoint()
 
                 if not reply.tool_calls:
                     stop_reason = "final_answer"
@@ -136,6 +183,7 @@ class AgentLoop:
                                     status = "error" if tool_result.is_error else "ok"
                             outcome.update(is_error=tool_result.is_error, status=status)
                             session.append(tool_result)
+                            checkpoint()
                         except KeyboardInterrupt:
                             status = "cancelled"
                             raise
