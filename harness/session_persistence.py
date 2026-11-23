@@ -78,36 +78,28 @@ def save_session(session: Session, path: str | os.PathLike[str]) -> None:
     if not session_path.name:
         raise SessionPersistenceError("会话路径不能为空。")
 
-    parent = session_path.parent
     try:
-        parent.mkdir(parents=True, exist_ok=True)
-        encoded = _encode_session(session)
-        temporary_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=parent,
-                prefix=f".{session_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary_path = handle.name
-                os.chmod(handle.name, 0o600)
-                json.dump(encoded, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, session_path)
-            temporary_path = None
-        finally:
-            if temporary_path is not None:
-                try:
-                    os.unlink(temporary_path)
-                except FileNotFoundError:
-                    pass
+        save_private_json(session_path, _encode_session(session))
     except (OSError, TypeError, ValueError) as exc:
         raise SessionPersistenceError(f"无法保存会话文件 {session_path}：{_reason(exc)}") from exc
+
+
+def save_private_json(path: Path, document: dict[str, JSONValue]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temporary_path = handle.name
+            json.dump(document, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            Path(temporary_path).unlink(missing_ok=True)
 
 
 def _encode_session(session: Session) -> dict[str, JSONValue]:

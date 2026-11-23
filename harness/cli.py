@@ -29,6 +29,7 @@ from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
+from .memory import WorkspaceMemory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import PermissionConfigError, PermissionPolicy
 from .python_tool import register_python_tool
@@ -45,6 +46,10 @@ from .workspace import Workspace, WorkspaceError
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
 
 type RetrieveReferences = Callable[[str], tuple[RetrievedReference, ...]]
+
+
+class MemoryReadError(ValueError):
+    pass
 
 
 @dataclass
@@ -117,6 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     input_mode.add_argument("--pending-tools", action="store_true", help="列出 --session 中状态未知的工具调用。")
     input_mode.add_argument("--resolve-tool", metavar="CALL_ID", help="为首个待核对调用记录人工核对结果。")
+    input_mode.add_argument("--memory-list", action="store_true", help="列出工作区的结构化记忆。")
+    input_mode.add_argument("--memory-set", metavar="KEY", help="写入或更新工作区记忆。")
+    input_mode.add_argument("--memory-delete", metavar="KEY", help="删除一条工作区记忆。")
+    parser.add_argument("--memory-value", metavar="TEXT", help="--memory-set 的记忆正文。")
+    parser.add_argument("--memory-source", metavar="TEXT", help="--memory-set 的来源，默认用户显式设置。")
+    parser.add_argument("--use-memory", action="store_true", help="将相关工作区记忆作为参考资料发送给所选模型。")
     parser.add_argument("--resolution-json", metavar="JSON",
                         help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
     parser.add_argument("--python-tool", action="store_true",
@@ -584,6 +595,18 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     comparing = args.compare_context is not None
     resolving = args.pending_tools or args.resolve_tool is not None
+    memory_admin = args.memory_list or args.memory_set is not None or args.memory_delete is not None
+    if (memory_admin or args.use_memory) and args.workspace is None:
+        parser.error("记忆操作需要 --workspace。")
+    if memory_admin and any((args.use_memory, args.retrieve_sessions, args.show_config, args.list_skills,
+                             args.workspace_init, args.workspace_info, args.session is not None, args.stream)):
+        parser.error("请独立运行记忆管理命令。")
+    if args.use_memory and (resolving or args.call_tool is not None or args.workspace_init
+                            or args.workspace_info or args.list_skills):
+        parser.error("--use-memory 适用于对话、恢复、上下文对比或 --show-config。")
+    if ((args.memory_value is not None) != (args.memory_set is not None)
+            or (args.memory_source is not None and args.memory_set is None)):
+        parser.error("--memory-set 需要 --memory-value，可选 --memory-source。")
     if resolving and (args.session is None or args.show_config or args.workspace_init or args.workspace_info):
         parser.error("--pending-tools/--resolve-tool 需要 --session，且应独立运行。")
     if (args.resolution_json is not None) != (args.resolve_tool is not None):
@@ -710,8 +733,31 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown["file_tools"] = True
         if args.python_tool:
             shown["python_tool"] = True
+        if args.use_memory:
+            shown["use_memory"] = True
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
+
+    memory = None
+    if memory_admin or args.use_memory:
+        assert workspace is not None
+        try:
+            memory = WorkspaceMemory(workspace.root)
+            if args.memory_list:
+                print(json.dumps(memory.entries(), ensure_ascii=False, indent=2))
+                return 0
+            if args.memory_set is not None:
+                memory.update(args.memory_set, value=args.memory_value,
+                              source=args.memory_source if args.memory_source is not None else "用户显式设置")
+                print("已保存记忆。")
+                return 0
+            if args.memory_delete is not None:
+                memory.update(args.memory_delete)
+                print("已删除记忆。")
+                return 0
+        except (OSError, ValueError) as exc:
+            print(f"记忆操作失败：{exc}", file=sys.stderr)
+            return 2
 
     skill_catalog = None
     skill_names = tuple(args.skills or ())
@@ -828,6 +874,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.retrieve_sessions:
         assert workspace is not None
         retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path)
+    if memory is not None:
+        session_retrieve = retrieve
+
+        def with_memory(prompt: str) -> tuple[RetrievedReference, ...]:
+            try:
+                matches = memory.retrieve(prompt)
+            except (OSError, ValueError) as exc:
+                raise MemoryReadError(f"记忆读取失败：{exc}") from exc
+            return matches + (session_retrieve(prompt) if session_retrieve is not None else ())
+
+        retrieve = with_memory
 
     if comparing:
         try:
@@ -841,7 +898,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         except KeyboardInterrupt:
             print("\n已取消。", file=sys.stderr)
             return 130
-        except (HistorySummaryError, ModelAdapterError) as exc:
+        except (HistorySummaryError, MemoryReadError, ModelAdapterError) as exc:
             print(f"上下文对比失败：{exc}", file=sys.stderr)
             return 1
         return 0
@@ -982,7 +1039,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
-    except (ContextBudgetError, TokenBudgetError, HistorySummaryError) as exc:
+    except (ContextBudgetError, TokenBudgetError, HistorySummaryError, MemoryReadError) as exc:
         print(f"上下文组装失败：{exc}", file=sys.stderr)
         return 1
     except ModelAdapterError as exc:

@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 
 /.harness/ollama/
+/.harness/memory.json
+/.harness/.memory.json.harness.lock
+/.harness/.memory.json.*.tmp
