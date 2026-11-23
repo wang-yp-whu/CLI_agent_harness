@@ -5,6 +5,7 @@ project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 export OLLAMA_MODELS="$project_root/.harness/ollama/models"
 export OLLAMA_HOST=127.0.0.1:11435
 export OLLAMA_NO_CLOUD=1
+export OLLAMA_CONTEXT_LENGTH="${OLLAMA_CONTEXT_LENGTH:-16384}"
 
 mkdir -p "$OLLAMA_MODELS"
 exec ollama serve
