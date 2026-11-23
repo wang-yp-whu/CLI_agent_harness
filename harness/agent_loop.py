@@ -8,6 +8,7 @@ from typing import Literal
 
 from .context import ContextStrategy, ModelContext
 from .hooks import HookEvent, Hooks
+from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
 from .session import AssistantMessage, Session, ToolResultMessage, UserMessage
 from .tools import ToolRegistry
 
@@ -42,6 +43,8 @@ class AgentLoop:
     strategy: ContextStrategy
     max_rounds: int = 8
     hooks: Hooks | None = None
+    permissions: PermissionPolicy | None = None
+    approve_tool: ApprovalCallback | None = None
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
@@ -107,8 +110,27 @@ class AgentLoop:
                                 )
                                 status = "blocked"
                             else:
-                                tool_result = self.tools.execute(call)
-                                status = "error" if tool_result.is_error else "ok"
+                                permission = self.permissions.check(call) if self.permissions else None
+                                if permission is not None and permission.action is PermissionAction.DENY:
+                                    content, is_error = denied_tool_result(call, permission.reason or "权限策略拒绝。")
+                                    tool_result = ToolResultMessage(
+                                        tool_call_id=call.id, content=content, is_error=is_error,
+                                    )
+                                    status = "denied"
+                                elif permission is not None and permission.action is PermissionAction.APPROVE:
+                                    approved = self.approve_tool(call) if self.approve_tool else False
+                                    if not approved:
+                                        content, is_error = denied_tool_result(call, "审批未通过：用户未批准。")
+                                        tool_result = ToolResultMessage(
+                                            tool_call_id=call.id, content=content, is_error=is_error,
+                                        )
+                                        status = "approval_denied"
+                                    else:
+                                        tool_result = self.tools.execute(call)
+                                        status = "error" if tool_result.is_error else "ok"
+                                else:
+                                    tool_result = self.tools.execute(call)
+                                    status = "error" if tool_result.is_error else "ok"
                             outcome.update(is_error=tool_result.is_error, status=status)
                             session.append(tool_result)
                         except KeyboardInterrupt:
