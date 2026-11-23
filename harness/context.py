@@ -39,6 +39,12 @@ class HistorySummary:
 
 
 @dataclass(frozen=True, slots=True)
+class RetrievedReference:
+    source: str
+    excerpt: str
+
+
+@dataclass(frozen=True, slots=True)
 class ModelContext:
     strategy: str
     system_prompt: str
@@ -46,6 +52,7 @@ class ModelContext:
     history_summary: HistorySummary | None
     recent_turns: tuple[Turn, ...]
     current_turn: Turn
+    retrieved_references: tuple[RetrievedReference, ...] = ()
 
 
 class HistorySummarizer(Protocol):
@@ -109,6 +116,8 @@ def context_json_fields(value: object) -> dict[str, object]:
     if not is_dataclass(value) or isinstance(value, type):
         raise TypeError(f"无法序列化上下文字段：{type(value).__name__}")
     values = {field.name: getattr(value, field.name) for field in fields(value)}
+    if isinstance(value, ModelContext) and not value.retrieved_references:
+        del values["retrieved_references"]
     if isinstance(value, (UserMessage, AssistantMessage, ToolResultMessage)):
         return {"role": value.role, **values}
     return values

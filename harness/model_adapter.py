@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .chat_stream import ChatStreamError, read_chat_stream
 from .config import DEEPSEEK_BASE_URL, validate_base_url
-from .context import HistorySummary, ModelContext
+from .context import HistorySummary, ModelContext, context_json_fields
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 
 
@@ -107,6 +107,11 @@ class OpenAICompatibleModel:
             summary = _summary_text(context.history_summary)
             if summary:
                 messages.append({"role": "user", "content": summary})
+        if context.retrieved_references:
+            references = json.dumps(
+                context.retrieved_references, ensure_ascii=False, default=context_json_fields,
+            )
+            messages.append({"role": "user", "content": f"跨会话检索参考资料（JSON）：\n{references}"})
         for turn in (*context.recent_turns, context.current_turn):
             messages.extend(cls._message_to_api(message) for message in turn)
 
