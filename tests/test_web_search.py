@@ -48,7 +48,7 @@ class WebSearchTests(unittest.TestCase):
         return registry
 
     def call(self, registry: ToolRegistry, arguments: dict[str, object]):
-        return registry.execute(ToolCall("test-call", "web_search", arguments))
+        return registry.execute(ToolCall("test-call", "web_search", arguments), approve=lambda _call, _preview: True)
 
     def test_registration_is_explicit_and_approval_gated(self) -> None:
         registry = ToolRegistry()

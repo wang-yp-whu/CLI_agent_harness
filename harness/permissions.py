@@ -85,7 +85,7 @@ class PermissionPolicy:
         return PermissionCheck(PermissionAction.ALLOW)
 
 
-ApprovalCallback = Callable[[ToolCall], bool]
+ApprovalCallback = Callable[[ToolCall, str | None], bool]
 
 
 def denied_tool_result(call: ToolCall, reason: str) -> tuple[JSONValue, bool]:

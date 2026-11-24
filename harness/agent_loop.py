@@ -184,22 +184,14 @@ class AgentLoop:
                                         tool_call_id=call.id, content=content, is_error=is_error,
                                     )
                                     status = "denied"
-                                elif self.tools.requires_approval(call.name) or (
-                                    permission is not None and permission.action is PermissionAction.APPROVE
-                                ):
-                                    approved = self.approve_tool(call) if self.approve_tool else False
-                                    if not approved:
-                                        content, is_error = denied_tool_result(call, "审批未通过：用户未批准。")
-                                        tool_result = ToolResultMessage(
-                                            tool_call_id=call.id, content=content, is_error=is_error,
-                                        )
-                                        status = "approval_denied"
-                                    else:
-                                        tool_result = self.tools.execute(call)
-                                        status = "error" if tool_result.is_error else "ok"
                                 else:
-                                    tool_result = self.tools.execute(call)
-                                    status = "error" if tool_result.is_error else "ok"
+                                    execution = self.tools.dispatch(
+                                        call, approve=self.approve_tool,
+                                        require_approval=permission is not None and permission.action is PermissionAction.APPROVE,
+                                    )
+                                    tool_result, status = execution.result, execution.status
+                                    if execution.log_fields is not None:
+                                        outcome.update(execution.log_fields)
                             outcome.update(is_error=tool_result.is_error, status=status)
                             session.append(tool_result)
                             checkpoint()

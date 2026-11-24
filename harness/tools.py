@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 
+from .permissions import ApprovalCallback, denied_tool_result
 from .session import JSONValue, ToolCall, ToolResultMessage
 
 
@@ -19,10 +20,30 @@ class ToolDefinition:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedTool:
+    """A preview and the exact action it describes, with no side effects until apply."""
+
+    preview: str
+    apply: Callable[[], JSONValue]
+    log_fields: dict[str, int | bool]
+
+
+PrepareTool = Callable[[dict[str, JSONValue]], PreparedTool]
+
+
+@dataclass(frozen=True, slots=True)
 class RegisteredTool:
     definition: ToolDefinition
-    handler: ToolHandler
+    handler: ToolHandler | None
     requires_approval: bool = False
+    prepare: PrepareTool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+    result: ToolResultMessage
+    status: str
+    log_fields: dict[str, int | bool] | None = None
 
 
 class ToolRegistry:
@@ -39,7 +60,12 @@ class ToolRegistry:
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool.definition for tool in self._tools.values())
 
-    def register(self, definition: ToolDefinition, handler: ToolHandler, *, requires_approval: bool = False) -> None:
+    def register(
+        self, definition: ToolDefinition, handler: ToolHandler | None = None, *,
+        requires_approval: bool = False, prepare: PrepareTool | None = None,
+    ) -> None:
+        if (handler is None) == (prepare is None):
+            raise ValueError("工具须注册执行函数或审批预览函数，二选一。")
         if not definition.name or definition.name.strip() != definition.name:
             raise ValueError("工具名称必须是非空且不含首尾空格的字符串。")
         if definition.name in self._tools:
@@ -47,28 +73,56 @@ class ToolRegistry:
         self._validate_schema(definition.parameters, path=f"工具 {definition.name} 参数 schema")
         if definition.parameters.get("type") != "object":
             raise ValueError("工具参数 schema 的顶层 type 必须是 object。")
-        self._tools[definition.name] = RegisteredTool(definition, handler, requires_approval)
+        self._tools[definition.name] = RegisteredTool(
+            definition, handler, requires_approval or prepare is not None, prepare,
+        )
 
     def requires_approval(self, name: str) -> bool:
         tool = self._tools.get(name)
         return tool is not None and tool.requires_approval
 
-    def execute(self, call: ToolCall) -> ToolResultMessage:
+    def execute(self, call: ToolCall, *, approve: ApprovalCallback | None = None) -> ToolResultMessage:
+        return self.dispatch(call, approve=approve).result
+
+    def dispatch(
+        self, call: ToolCall, *, approve: ApprovalCallback | None = None, require_approval: bool = False,
+    ) -> ToolExecution:
         tool = self._tools.get(call.name)
         if tool is None:
-            return self._error(call, f"未知工具：{call.name}")
+            return ToolExecution(self._error(call, f"未知工具：{call.name}"), "error")
 
         try:
             self._validate_arguments(tool.definition.parameters, call.arguments)
-            result = tool.handler(call.arguments)
+            prepared = tool.prepare(call.arguments) if tool.prepare is not None else None
+        except Exception as exc:
+            return self._failure(call, exc)
+
+        if tool.requires_approval or require_approval:
+            preview = prepared.preview if prepared is not None else None
+            if approve is None or not approve(call, preview):
+                content, _ = denied_tool_result(call, "审批未通过：用户未批准。")
+                return ToolExecution(self._error(call, content), "approval_denied")
+
+        try:
+            if prepared is not None:
+                result = prepared.apply()
+            else:
+                assert tool.handler is not None
+                result = tool.handler(call.arguments)
             self._ensure_json_value(result, path="工具结果")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        except (TypeError, ValueError) as exc:
-            return self._error(call, str(exc))
         except Exception as exc:  # Keep tool failures inside the structured tool-result channel.
-            return self._error(call, f"工具 {call.name!r} 执行失败：{exc}")
+            return self._failure(call, exc)
 
-        return ToolResultMessage(tool_call_id=call.id, content=content)
+        return ToolExecution(
+            ToolResultMessage(tool_call_id=call.id, content=content),
+            "ok", prepared.log_fields if prepared is not None else None,
+        )
+
+    @classmethod
+    def _failure(cls, call: ToolCall, exc: Exception) -> ToolExecution:
+        message = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"工具 {call.name!r} 执行失败：{exc}"
+        return ToolExecution(cls._error(call, message), "error")
 
     @staticmethod
     def _error(call: ToolCall, message: str) -> ToolResultMessage:

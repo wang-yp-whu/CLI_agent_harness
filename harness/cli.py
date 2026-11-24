@@ -34,7 +34,7 @@ from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
 from .memory import WorkspaceMemory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
-from .permissions import PermissionConfigError, PermissionPolicy
+from .permissions import ApprovalCallback, PermissionConfigError, PermissionPolicy
 from .python_tool import register_python_tool
 from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
@@ -433,7 +433,7 @@ def reply_to_user(
     stream: bool = False,
     hooks: Hooks | None = None,
     permissions: PermissionPolicy | None = None,
-    approve_tool: Callable[[ToolCall], bool] | None = None,
+    approve_tool: ApprovalCallback | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
     auto_skills: bool = False,
@@ -560,7 +560,7 @@ def chat(
     stream: bool = False,
     hooks: Hooks | None = None,
     permissions: PermissionPolicy | None = None,
-    approve_tool: Callable[[ToolCall], bool] | None = None,
+    approve_tool: ApprovalCallback | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
     auto_skills: bool = False,
@@ -607,13 +607,18 @@ def chat(
             all_turns_completed = all_turns_completed and result.completed
 
 
-def approve_tool(call: ToolCall) -> bool:
+def approve_tool(call: ToolCall, preview: str | None = None) -> bool:
     if not sys.stdin.isatty():
         print(f"[审批] 工具 {call.name} 需要交互式终端确认。", file=sys.stderr, flush=True)
         return False
-    arguments = json.dumps(call.arguments, ensure_ascii=False)
-    preview = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in arguments)
-    print(f"[审批] {call.name}({preview})，允许？[y/N] ", end="", file=sys.stderr, flush=True)
+    if preview is None:
+        arguments = json.dumps(call.arguments, ensure_ascii=False)
+        arguments = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in arguments)
+        label = f"{call.name}({arguments})，允许？"
+    else:
+        print(f"[审批] {call.name}\n{preview}", file=sys.stderr)
+        label = "应用以上文件变更？"
+    print(f"[审批] {label}[y/N] ", end="", file=sys.stderr, flush=True)
     try:
         answer = input()
     except EOFError:
@@ -629,10 +634,7 @@ def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
         return 2
 
     call = ToolCall(id="cli-manual-call", name=name, arguments=arguments)
-    if registry.requires_approval(name) and not approve_tool(call):
-        print(f"工具错误：审批未通过，{name} 未执行。", file=sys.stderr)
-        return 2
-    result = registry.execute(call)
+    result = registry.execute(call, approve=approve_tool)
     if result.is_error:
         print(f"工具错误：{result.content}", file=sys.stderr)
         return 2
