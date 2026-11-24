@@ -37,7 +37,7 @@ from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
-from .skills import SkillCatalog, SkillError
+from .skills import Skill, SkillCatalog, SkillError
 from .tools import ToolRegistry, build_default_tool_registry
 from .token_budget import BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--skills-dir",
         action="append",
         metavar="PATH",
-        help="技能目录，可重复指定；省略时 --skill 和 --list-skills 使用工作区技能目录。",
+        help="技能目录，可重复指定；省略时工作区技能目录可供 --skill、--auto-skills 和 --list-skills 使用。",
     )
     parser.add_argument(
         "--skill",
@@ -194,6 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="skills",
         metavar="NAME",
         help="启用一个已发现的技能，可重复指定。",
+    )
+    parser.add_argument(
+        "--auto-skills",
+        action="store_true",
+        help="按每轮用户输入与 Skill description 的词项重合度选择并注入最多 3 个技能。",
     )
     parser.add_argument(
         "--list-skills",
@@ -400,6 +405,7 @@ def reply_to_user(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    auto_skills: bool = False,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     session_path: str | None = None,
     retrieve: RetrieveReferences | None = None,
@@ -414,10 +420,29 @@ def reply_to_user(
             message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
         )
         strategy = with_retrieved_references(strategy, retrieve(query))
-    active_skills = skill_catalog.select(skill_names) if skill_catalog is not None else ()
-    if active_skills:
+    active_skills: tuple[Skill, ...] = ()
+    automatic_skills: tuple[Skill, ...] = ()
+    if skill_catalog is not None:
+        active_skills = skill_catalog.select(skill_names)
+        if auto_skills:
+            query = prompt if prompt is not None else next(
+                message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
+            )
+            explicit_names = {skill.name for skill in active_skills}
+            automatic_skills = tuple(
+                skill for skill in skill_catalog.select_relevant(query)
+                if skill.name not in explicit_names
+            )
+            active_skills += automatic_skills
+    if skill_names:
         print(
-            f"[Skill] 已启用：{', '.join(skill.name for skill in active_skills)}",
+            f"[Skill] 显式启用：{', '.join(skill.name for skill in skill_catalog.select(skill_names))}",
+            file=sys.stderr,
+            flush=True,
+        )
+    if automatic_skills:
+        print(
+            f"[Skill] description 匹配：{', '.join(skill.name for skill in automatic_skills)}",
             file=sys.stderr,
             flush=True,
         )
@@ -502,6 +527,7 @@ def chat(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    auto_skills: bool = False,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
@@ -532,6 +558,7 @@ def chat(
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=auto_skills,
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
@@ -653,11 +680,12 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--permissions-config 适用于单轮对话和 --chat。")
     if args.mcp_config is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--mcp-config 适用于单轮对话和 --chat。")
-    if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing):
-        parser.error("--list-skills 不能与输入、--call-tool、--chat 或 --compare-context 一起使用。")
-    if (args.list_skills or args.skills) and args.skills_dir is None and args.workspace is None:
-        parser.error("使用 --skill 或 --list-skills 时需要 --skills-dir 或 --workspace。")
-    if (args.skills_dir is not None or args.skills or args.list_skills) and (
+    if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing
+                             or args.auto_skills):
+        parser.error("--list-skills 不能与输入、--call-tool、--chat、--compare-context 或 --auto-skills 一起使用。")
+    if (args.list_skills or args.skills or args.auto_skills) and args.skills_dir is None and args.workspace is None:
+        parser.error("使用 --skill、--auto-skills 或 --list-skills 时需要 --skills-dir 或 --workspace。")
+    if (args.skills_dir is not None or args.skills or args.auto_skills or args.list_skills) and (
         args.call_tool is not None or args.show_config or comparing
     ):
         parser.error("技能参数适用于对话和 --list-skills。")
@@ -674,7 +702,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         if args.workspace is None:
             parser.error("--workspace-init/--workspace-info 需要 --workspace。")
         if args.show_config or any((
-            args.list_skills, args.skills, args.skills_dir, args.session is not None,
+            args.list_skills, args.skills, args.skills_dir, args.auto_skills, args.session is not None,
             args.run_log is not None, args.hooks_config is not None,
             args.permissions_config is not None, args.mcp_config is not None,
             args.stream, args.show_context,
@@ -787,7 +815,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 mcp_config = workspace.resolve_root_path(mcp_config, flag="--mcp-config")
             if skills_dirs is not None:
                 skills_dirs = tuple(workspace.resolve_root_path(path, flag="--skills-dir") for path in skills_dirs)
-            elif args.list_skills or skill_names:
+            elif args.list_skills or skill_names or args.auto_skills:
                 skills_dirs = (str(workspace.skills_dir),) if workspace.skills_dir.exists() else ()
         except (WorkspaceError, OSError, RuntimeError) as exc:
             print(f"工作区错误：{exc}", file=sys.stderr)
@@ -1007,6 +1035,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=args.auto_skills,
                     system_prompt=system_prompt,
                     retrieve=retrieve,
                     token_budget=token_budget,
@@ -1035,6 +1064,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=args.auto_skills,
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,

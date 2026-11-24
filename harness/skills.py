@@ -13,6 +13,27 @@ class SkillError(ValueError):
     """A skill directory or SKILL.md file is invalid."""
 
 
+_HAN = "\u3400-\u9fff"
+_TERM_RUNS = re.compile(fr"[{_HAN}]+|[^\W_{_HAN}]+")
+_LOW_SIGNAL_TERMS = {
+    "请问", "请你", "请帮", "帮我", "我想", "想要", "一下", "现在", "如何", "什么",
+    "可以", "能够", "需要", "这个", "那个", "一个", "进行", "以及", "并且", "工作",
+    "the", "a", "an", "to", "and", "of", "please", "can", "could", "would", "me", "my",
+    "you", "it", "this", "that", "help", "need",
+}
+
+
+def _description_terms(text: str) -> set[str]:
+    """Extract deterministic Chinese bigrams and English words for skill matching."""
+    terms: set[str] = set()
+    for run in _TERM_RUNS.findall(text.casefold()):
+        if "\u3400" <= run[0] <= "\u9fff" and len(run) > 1:
+            terms.update(run[index:index + 2] for index in range(len(run) - 1))
+        else:
+            terms.add(run)
+    return terms - _LOW_SIGNAL_TERMS
+
+
 @dataclass(frozen=True, slots=True)
 class Skill:
     name: str
@@ -59,6 +80,35 @@ class SkillCatalog:
         if unknown:
             raise SkillError(f"未知技能：{unknown!r}。可用技能：{sorted(by_name)!r}。")
         return tuple(by_name[name] for name in names)
+
+    def select_relevant(self, prompt: str, *, max_skills: int = 3) -> tuple[Skill, ...]:
+        """Select up to ``max_skills`` by lexical overlap with each skill description.
+
+        This deliberately avoids an extra model request. The description is the only
+        skill metadata used for matching; instructions and names do not affect ranking.
+        """
+        if max_skills < 1:
+            raise ValueError("max_skills 必须是正整数。")
+        prompt_terms = _description_terms(prompt)
+        if not prompt_terms:
+            return ()
+
+        ranked: list[tuple[int, float, int, Skill]] = []
+        for order, skill in enumerate(self.skills):
+            description_terms = _description_terms(skill.description)
+            overlap = prompt_terms & description_terms
+            # Two Chinese bigrams reduce accidental matches. A single distinctive
+            # English word is still enough to support short English prompts.
+            distinctive_english = any(
+                len(term) >= 4 and not ("\u3400" <= term[0] <= "\u9fff")
+                for term in overlap
+            )
+            if len(overlap) >= 2 or distinctive_english:
+                coverage = len(overlap) / len(description_terms)
+                ranked.append((len(overlap), coverage, order, skill))
+
+        ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        return tuple(row[3] for row in ranked[:max_skills])
 
     @staticmethod
     def system_prompt(
