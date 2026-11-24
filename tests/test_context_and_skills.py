@@ -57,7 +57,7 @@ class SkillSelectionTests(unittest.TestCase):
             with (patch("harness.cli.respond", side_effect=model),
                   redirect_stdout(StringIO()), redirect_stderr(StringIO())):
                 code = main([
-                    "--skills-dir", directory, "--auto-skills", "--no-turn-stats",
+                    "--skills-dir", directory, "--auto-skills", "--skill-matching", "lexical", "--no-turn-stats",
                     "请读取工作区里的配置文件",
                 ])
 
