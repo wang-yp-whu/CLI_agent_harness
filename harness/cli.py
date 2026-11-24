@@ -41,6 +41,7 @@ from .skills import SkillCatalog, SkillError
 from .tools import ToolRegistry, build_default_tool_registry
 from .token_budget import BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
+from .web_search import register_web_search_tool
 
 
 PROGRAM_DESCRIPTION = "由本地 LLM 驱动的 CLI Agent Harness"
@@ -132,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
     parser.add_argument("--python-tool", action="store_true",
                         help="启用 Docker 隔离的单文件 Python 验证，需要 --workspace。")
+    parser.add_argument("--web-search", action="store_true",
+                        help="启用 Brave 网页搜索工具；需要 BRAVE_SEARCH_API_KEY，查询将离开本机且每次调用都需确认。")
     parser.add_argument(
         "--provider",
         choices=("fake", "openai-compatible", "deepseek"),
@@ -613,6 +616,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--resolve-tool 与 --resolution-json 必须一起使用。")
     if args.python_tool and (args.workspace is None or args.workspace_init or args.workspace_info or args.list_skills):
         parser.error("--python-tool 需要 --workspace，适用于对话和工具调用。")
+    if args.web_search and (args.workspace_init or args.workspace_info or args.list_skills or resolving or memory_admin):
+        parser.error("--web-search 适用于模型对话、恢复、上下文对比或 --call-tool。")
     token_budget = None
     if args.context_window is not None:
         if args.call_tool is not None or args.workspace_init or args.workspace_info or args.list_skills:
@@ -733,6 +738,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown["file_tools"] = True
         if args.python_tool:
             shown["python_tool"] = True
+        if args.web_search:
+            shown["web_search"] = True
         if args.use_memory:
             shown["use_memory"] = True
         print(json.dumps(shown, ensure_ascii=False, indent=2))
@@ -815,6 +822,13 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             register_python_tool(registry, workspace)
         except OSError as exc:
             print(f"Python 工具初始化失败：{exc}", file=sys.stderr)
+            return 2
+    if args.web_search:
+        api_key = os.environ.get("BRAVE_SEARCH_API_KEY", "")
+        try:
+            register_web_search_tool(registry, api_key=api_key)
+        except ValueError as exc:
+            print(f"网页搜索初始化失败：{exc}", file=sys.stderr)
             return 2
     if args.call_tool is not None:
         try:
