@@ -2,7 +2,7 @@
 
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -17,12 +17,22 @@ from .workspace import Workspace
 MAX_FILE_BYTES = 256 * 1024
 READ_CHARS = 1200
 LIST_PAGE_SIZE = 20
+LIST_ENTRIES = 512
 SEARCH_ENTRIES = 300
+SEARCH_FILES = 32
 SEARCH_DEPTH = 12
 SEARCH_MATCHES = 8
+MAX_NAME_BYTES = 255
+MAX_RELATIVE_BYTES = 1024
+MAX_PATH_PARTS = 32
+MAX_INPUT_BYTES = 4096
 _TEMP_PREFIX = ".harness-write-"
 _PREVIEW_CHARS = 4_000
 _EDIT_CONFLICT = "文件在预览或审批期间发生变化，请重新读取后再编辑。"
+
+
+class _DirectoryChanged(ValueError):
+    """Do not return partial search results from a directory that has moved."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +50,8 @@ class WorkspaceFiles:
         if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
             raise OSError("文件工具需要支持目录文件描述符和 O_NOFOLLOW 的系统（例如 macOS 或 Linux）。")
         self.root = workspace.root
+        if _utf8_size(str(self.root)) is None:
+            raise ValueError("工作区路径必须是有效的 UTF-8。")
         self.directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with self._open_root() as descriptor:
             self.root_identity = _identity(os.fstat(descriptor))
@@ -56,8 +68,13 @@ class WorkspaceFiles:
         return not any(folded[:len(prefix)] == prefix for prefix in self.protected)
 
     def _path(self, raw: str, *, directory: bool = False) -> tuple[str, ...]:
-        if not raw.strip() or "\0" in raw or not _utf8_name(raw):
-            raise ValueError("路径必须是非空字符串。")
+        if len(raw) > MAX_INPUT_BYTES:
+            raise ValueError("输入路径不能超过 4096 字节。")
+        size = _utf8_size(raw)
+        if not raw.strip() or "\0" in raw or size is None:
+            raise ValueError("路径必须是非空的 UTF-8 字符串，且不能含空字符。")
+        if size > MAX_INPUT_BYTES:
+            raise ValueError("输入路径不能超过 4096 字节。")
         path = Path(raw)
         if path.is_absolute():
             if not path.is_relative_to(self.root):
@@ -66,6 +83,8 @@ class WorkspaceFiles:
         parts = path.parts
         if ".." in parts or not self._allowed(parts):
             raise ValueError("路径不可用。请选择工作区中的普通文件或目录。")
+        if not _bounded_parts(parts):
+            raise ValueError("路径最多 32 层、相对路径最多 1024 字节，单个名称最多 255 字节。")
         if not parts and not directory:
             raise ValueError("请指定文件路径。")
         return parts
@@ -82,8 +101,17 @@ class WorkspaceFiles:
         with self._open_root() as root:
             if _identity(os.fstat(root)) != self.root_identity:
                 raise ValueError("工作区根目录已变更，请重新启动 CLI 确认工作区。")
-            with _walk_directories(os.dup(root), parts, self.directory_flags) as descriptor:
+            with _walk_directories(os.dup(root), parts, self.directory_flags, device=self.root_identity[0]) as descriptor:
                 yield descriptor
+
+    def _verify_directory(self, parts: tuple[str, ...], descriptor: int) -> None:
+        try:
+            with self._directory(parts) as current:
+                same = _identity(os.fstat(current)) == _identity(os.fstat(descriptor))
+        except (OSError, ValueError) as exc:
+            raise _DirectoryChanged("工作区根目录或目标目录已变更或无法重新验证，请重新确认路径。") from exc
+        if not same:
+            raise _DirectoryChanged("目标目录已变更，请重新确认路径。")
 
     def _location(self, parts: tuple[str, ...]) -> dict[str, str]:
         return {"path": _display(parts), "absolute_path": str(self.root.joinpath(*parts))}
@@ -93,20 +121,28 @@ class WorkspaceFiles:
         offset = args.get("offset", 0)
         if offset < 0:
             raise ValueError("offset 必须大于或等于 0。")
-        with self._directory(parts) as descriptor, os.scandir(descriptor) as entries:
+        truncated = False
+        with self._directory(parts) as descriptor:
             items = []
-            for entry in entries:
-                if not self._allowed((*parts, entry.name)) or not _utf8_name(entry.name):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    items.append({"name": entry.name, "type": "directory"})
-                elif entry.is_file(follow_symlinks=False):
-                    items.append({"name": entry.name, "type": "file"})
+            with os.scandir(descriptor) as entries:
+                for index, entry in enumerate(entries):
+                    if index == LIST_ENTRIES:
+                        truncated = True
+                        break
+                    relative = (*parts, entry.name)
+                    if not self._allowed(relative) or not _bounded_parts(relative):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        items.append({"name": entry.name, "type": "directory"})
+                    elif entry.is_file(follow_symlinks=False):
+                        items.append({"name": entry.name, "type": "file"})
+            self._verify_directory(parts, descriptor)
         items.sort(key=lambda item: item["name"])
         stop = offset + LIST_PAGE_SIZE
         return {
             **self._location(parts), "entries": items[offset:stop],
             "next_offset": stop if stop < len(items) else None,
+            "truncated": truncated,
         }
 
     def read_file(self, args: dict[str, JSONValue]) -> JSONValue:
@@ -116,6 +152,7 @@ class WorkspaceFiles:
             raise ValueError("start_line 从 1 开始，max_lines 必须在 1 到 100 之间。")
         with self._directory(parts[:-1]) as descriptor:
             text, _ = _read_text(descriptor, parts[-1])
+            self._verify_directory(parts[:-1], descriptor)
         lines = text.splitlines(keepends=True)
         visited, remaining = 0, READ_CHARS
         output = []
@@ -141,50 +178,68 @@ class WorkspaceFiles:
             raise ValueError("只能验证工作区内的 .py 文件。")
         with self._directory(parts[:-1]) as descriptor:
             source, _ = _read_text(descriptor, parts[-1])
+            self._verify_directory(parts[:-1], descriptor)
         return source
 
     def search_text(self, args: dict[str, JSONValue]) -> JSONValue:
         start = self._path(args.get("path", "."), directory=True)
         query = args["query"]
-        if not 1 <= len(query) <= 120 or query.splitlines() != [query]:
+        if not 1 <= len(query) <= 120 or "\0" in query or query.splitlines() != [query] or _utf8_size(query) is None:
             raise ValueError("query 必须是 1 到 120 字符的单行文本。")
         matches = []
-        visited = 0
+        visited = files = skipped = 0
         truncated = False
+        exhausted = False
 
         def scan(descriptor: int, parts: tuple[str, ...], depth: int) -> None:
-            nonlocal visited, truncated
+            self._verify_directory(parts, descriptor)
+            scan_entries(descriptor, parts, depth)
+            self._verify_directory(parts, descriptor)
+
+        def scan_entries(descriptor: int, parts: tuple[str, ...], depth: int) -> None:
+            nonlocal visited, files, skipped, truncated, exhausted
             with os.scandir(descriptor) as entries:
                 for entry in entries:
-                    if visited >= SEARCH_ENTRIES or len(matches) >= SEARCH_MATCHES:
-                        truncated = True
+                    if exhausted or visited >= SEARCH_ENTRIES or len(matches) >= SEARCH_MATCHES:
+                        truncated = exhausted = True
                         return
                     visited += 1
                     relative = (*parts, entry.name)
-                    if not self._allowed(relative) or not _utf8_name(entry.name):
+                    if not self._allowed(relative):
+                        continue
+                    if not _bounded_parts(relative):
+                        skipped += 1
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             if depth >= SEARCH_DEPTH:
                                 truncated = True
                                 continue
-                            child = os.open(entry.name, self.directory_flags, dir_fd=descriptor)
-                            try:
+                            with _walk_directories(os.dup(descriptor), (entry.name,), self.directory_flags,
+                                                   device=self.root_identity[0]) as child:
                                 scan(child, relative, depth + 1)
-                            finally:
-                                os.close(child)
+                            if exhausted:
+                                return
                             continue
                         if not entry.is_file(follow_symlinks=False):
                             continue
+                        if files >= SEARCH_FILES:
+                            truncated = exhausted = True
+                            return
+                        files += 1
                         text, _ = _read_text(descriptor, entry.name)
+                        self._verify_directory(parts, descriptor)
+                    except _DirectoryChanged:
+                        raise
                     except (ValueError, OSError):
+                        skipped += 1
                         continue
                     for line_number, line in enumerate(text.splitlines(), 1):
                         index = line.find(query)
                         if index < 0:
                             continue
                         if len(matches) >= SEARCH_MATCHES:
-                            truncated = True
+                            truncated = exhausted = True
                             return
                         begin = max(0, index - 20)
                         excerpt = line[begin:index + len(query) + 20]
@@ -192,7 +247,10 @@ class WorkspaceFiles:
 
         with self._directory(start) as descriptor:
             scan(descriptor, start, 0)
-        return {"workspace_root": str(self.root), "matches": matches, "truncated": truncated}
+        return {
+            "workspace_root": str(self.root), "matches": matches,
+            "truncated": truncated, "skipped_entries": skipped,
+        }
 
     def create_file(self, args: dict[str, JSONValue]) -> PreparedTool:
         parts = self._path(args["path"])
@@ -206,6 +264,7 @@ class WorkspaceFiles:
                 pass
             else:
                 raise ValueError("目标文件已存在。请使用 edit_file 编辑现有文件。")
+            self._verify_directory(parts[:-1], descriptor)
         return self._prepare_write(parts, parent, text, content)
 
     def edit_file(self, args: dict[str, JSONValue]) -> PreparedTool:
@@ -213,9 +272,12 @@ class WorkspaceFiles:
         old, new = args["old_text"], args["new_text"]
         if not old:
             raise ValueError("old_text 不能为空。")
+        _encode_text(old)
+        _encode_text(new)
         with self._directory(parts[:-1]) as descriptor:
             parent = _identity(os.fstat(descriptor))
             text, original = _read_text(descriptor, parts[-1])
+            self._verify_directory(parts[:-1], descriptor)
         index = text.find(old)
         if index < 0:
             raise ValueError("文件中找不到 old_text。请先读取原文。")
@@ -246,7 +308,10 @@ class WorkspaceFiles:
                     current = _FileSnapshot(current_text, current_info)
                     if _revision(current.info) != _revision(original.info) or current.digest != original_digest:
                         raise ValueError(_EDIT_CONFLICT)
-                _publish(descriptor, parts[-1], content, original=original.info if original else None)
+                _publish(
+                    descriptor, parts[-1], content, original=original.info if original else None,
+                    verify_parent=lambda: self._verify_directory(parts[:-1], descriptor),
+                )
             operation = {"created": True} if original is None else {"replacements": 1}
             return {**location, **operation, "bytes": len(content), "diff_summary": summary}
 
@@ -324,13 +389,17 @@ def _write_preview(
 
 
 @contextmanager
-def _walk_directories(descriptor: int, parts: list[str] | tuple[str, ...], flags: int) -> Iterator[int]:
+def _walk_directories(
+    descriptor: int, parts: list[str] | tuple[str, ...], flags: int, *, device: int | None = None,
+) -> Iterator[int]:
     """Walk from an owned directory descriptor without following symlinks."""
     try:
         for part in parts:
             child = os.open(part, flags, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
+            if device is not None and os.fstat(descriptor).st_dev != device:
+                raise ValueError("文件工具不能跨入工作区内挂载的其他文件系统。")
         yield descriptor
     finally:
         os.close(descriptor)
@@ -344,25 +413,47 @@ def _display(parts: tuple[str, ...]) -> str:
     return Path(*parts).as_posix()
 
 
-def _utf8_name(name: str) -> bool:
+def _utf8_size(text: str) -> int | None:
     try:
-        name.encode("utf-8")
+        return len(text.encode("utf-8"))
     except UnicodeEncodeError:
+        return None
+
+
+def _bounded_parts(parts: tuple[str, ...]) -> bool:
+    if len(parts) > MAX_PATH_PARTS:
         return False
-    return True
+    size = max(0, len(parts) - 1)  # Separators in the relative path.
+    for part in parts:
+        length = _utf8_size(part)
+        if length is None or length > MAX_NAME_BYTES:
+            return False
+        size += length
+    return size <= MAX_RELATIVE_BYTES
 
 
 def _read_text(descriptor: int, filename: str) -> tuple[str, os.stat_result]:
+    # Reject special files before opening them. Recheck the opened descriptor
+    # as the entry may have changed between the two operations.
+    before = os.stat(filename, dir_fd=descriptor, follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError("仅支持无硬链接的普通文件，不跟随符号链接。")
+    if before.st_dev != os.fstat(descriptor).st_dev:
+        raise ValueError("文件工具不能访问挂载自其他文件系统的文件。")
+    if before.st_size > MAX_FILE_BYTES:
+        raise ValueError("文件超过 256 KiB。")
     source = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
     try:
         info = os.fstat(source)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("仅支持无硬链接的普通文件。")
-        if info.st_size > MAX_FILE_BYTES:
-            raise ValueError("文件超过 256 KiB。")
+        if _revision(info) != _revision(before):
+            raise ValueError("文件在打开期间发生变化，请重试。")
         with open(source, "rb", closefd=False) as handle:
             raw = handle.read(MAX_FILE_BYTES + 1)
-        if _revision(os.fstat(source)) != _revision(info):
+        try:
+            current = os.stat(filename, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise ValueError("文件在读取期间发生变化，请重试。") from exc
+        if _revision(os.fstat(source)) != _revision(info) or _revision(current) != _revision(info):
             raise ValueError("文件在读取期间发生变化，请重试。")
         if len(raw) > MAX_FILE_BYTES:
             raise ValueError("文件超过 256 KiB。")
@@ -370,17 +461,29 @@ def _read_text(descriptor: int, filename: str) -> tuple[str, os.stat_result]:
             raise ValueError("仅支持 UTF-8 文本文件。")
     finally:
         os.close(source)
-    return raw.decode("utf-8"), info
+    try:
+        return raw.decode("utf-8"), info
+    except UnicodeDecodeError as exc:
+        raise ValueError("仅支持 UTF-8 文本文件。") from exc
 
 
 def _encode_text(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    if b"\0" in raw or len(raw) > MAX_FILE_BYTES:
-        raise ValueError("写入内容必须是最多 256 KiB 的 UTF-8 文本。")
-    return raw
+    if len(text) <= MAX_FILE_BYTES and "\0" not in text:
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+        else:
+            if len(raw) <= MAX_FILE_BYTES:
+                return raw
+    raise ValueError("写入内容必须是最多 256 KiB 的 UTF-8 文本，且不能含空字符。")
 
 
-def _publish(descriptor: int, filename: str, content: bytes, *, original: os.stat_result | None = None) -> None:
+def _publish(
+    descriptor: int, filename: str, content: bytes, *,
+    original: os.stat_result | None = None, verify_parent: Callable[[], None],
+) -> None:
+    verify_parent()
     temporary = _TEMP_PREFIX + uuid4().hex
     target = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=descriptor)
     try:
@@ -391,6 +494,7 @@ def _publish(descriptor: int, filename: str, content: bytes, *, original: os.sta
             handle.flush()
             os.fsync(handle.fileno())
         if original is None:
+            verify_parent()
             try:
                 os.link(temporary, filename, src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
             except FileExistsError as exc:
@@ -402,6 +506,7 @@ def _publish(descriptor: int, filename: str, content: bytes, *, original: os.sta
                 raise ValueError(_EDIT_CONFLICT) from exc
             if _revision(current) != _revision(original):
                 raise ValueError(_EDIT_CONFLICT)
+            verify_parent()
             os.replace(temporary, filename, src_dir_fd=descriptor, dst_dir_fd=descriptor)
             temporary = None
     finally:
@@ -429,10 +534,10 @@ def register_file_tools(registry: ToolRegistry, workspace: Workspace) -> None:
         else:
             registry.register(definition, handler)
 
-    add(files.list_dir, "列出工作区一个目录中的文件与子目录。默认列出工作区根目录。", {
-        "offset": {"type": "integer", "description": "从 0 开始。更多结果请传入 next_offset。"},
+    add(files.list_dir, "分页列出工作区目录（默认根目录）。truncated 表示扫描上限内的列表不完整。", {
+        "offset": {"type": "integer", "description": "从 0 开始。下一页请使用 next_offset。"},
     }, [])
-    add(files.search_text, "递归搜索工作区目录内的 UTF-8 文本，按区分大小写的字面文字匹配，返回路径与行号。默认搜索根目录。", {
+    add(files.search_text, "在工作区按区分大小写的字面文本搜索（默认根目录），返回路径与行号。truncated 或 skipped_entries 表示结果可能不全。", {
         "query": {"type": "string", "description": "要搜索的单行字面文本。"},
     }, ["query"])
     add(files.read_file, "按行读取工作区内的 UTF-8 文本文件。", {
