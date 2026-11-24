@@ -14,6 +14,9 @@ from pathlib import Path
 from time import perf_counter
 
 from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn, pending_tools
+from .embeddings import (
+    DEFAULT_EMBEDDING_BASE_URL, DEFAULT_EMBEDDING_MODEL, EmbeddingError, OllamaEmbeddingProvider,
+)
 from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
 from .context import (
     DEFAULT_CONTEXT_STRATEGY, DEFAULT_SYSTEM_PROMPT, ContextStrategy, HistorySummarizer, ModelContext,
@@ -37,7 +40,10 @@ from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
-from .skills import SkillCatalog, SkillError
+from .skills import Skill, SkillCatalog, SkillError
+from .skill_matching import (
+    HybridSkillSelector, LexicalSkillSelector, SemanticSkillSelector, SkillSelector,
+)
 from .tools import ToolRegistry, build_default_tool_registry
 from .token_budget import BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
@@ -186,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--skills-dir",
         action="append",
         metavar="PATH",
-        help="技能目录，可重复指定；省略时 --skill 和 --list-skills 使用工作区技能目录。",
+        help="技能目录，可重复指定；省略时工作区技能目录可供 --skill、--auto-skills 和 --list-skills 使用。",
     )
     parser.add_argument(
         "--skill",
@@ -194,6 +200,36 @@ def build_parser() -> argparse.ArgumentParser:
         dest="skills",
         metavar="NAME",
         help="启用一个已发现的技能，可重复指定。",
+    )
+    parser.add_argument(
+        "--auto-skills",
+        action="store_true",
+        help="按每轮输入与 Skill description 的语义相似度选择并注入最多 3 个技能。",
+    )
+    parser.add_argument(
+        "--skill-matching",
+        choices=("semantic", "lexical", "hybrid"),
+        default=None,
+        help="自动技能匹配方法：semantic（默认，本地 Embedding）、lexical（纯本地词法）、hybrid（语义失败时显式回退）。",
+    )
+    parser.add_argument(
+        "--skill-embedding-model",
+        metavar="NAME",
+        default=None,
+        help=f"本地 Ollama Embedding 模型（默认 {DEFAULT_EMBEDDING_MODEL}；不会自动下载）。",
+    )
+    parser.add_argument(
+        "--skill-embedding-url",
+        metavar="URL",
+        default=None,
+        help=f"本机 Ollama 原生 API 地址（默认 {DEFAULT_EMBEDDING_BASE_URL}；仅允许 loopback）。",
+    )
+    parser.add_argument(
+        "--skill-threshold",
+        type=float,
+        default=None,
+        metavar="SCORE",
+        help="语义相似度最低阈值，范围 0–1（默认 0.55，尚待真实语料校准）。",
     )
     parser.add_argument(
         "--list-skills",
@@ -400,6 +436,8 @@ def reply_to_user(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    auto_skills: bool = False,
+    skill_selector: SkillSelector | None = None,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     session_path: str | None = None,
     retrieve: RetrieveReferences | None = None,
@@ -414,10 +452,33 @@ def reply_to_user(
             message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
         )
         strategy = with_retrieved_references(strategy, retrieve(query))
-    active_skills = skill_catalog.select(skill_names) if skill_catalog is not None else ()
-    if active_skills:
+    active_skills: tuple[Skill, ...] = ()
+    automatic_skills: tuple[Skill, ...] = ()
+    if skill_catalog is not None:
+        active_skills = skill_catalog.select(skill_names)
+        if auto_skills:
+            query = prompt if prompt is not None else next(
+                message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
+            )
+            explicit_names = {skill.name for skill in active_skills}
+            selector = skill_selector or LexicalSkillSelector()
+            automatic_skills = tuple(
+                skill for skill in selector.select(skill_catalog, query)
+                if skill.name not in explicit_names
+            )
+            active_skills += automatic_skills
+    if skill_names:
         print(
-            f"[Skill] 已启用：{', '.join(skill.name for skill in active_skills)}",
+            f"[Skill] 显式启用：{', '.join(skill.name for skill in skill_catalog.select(skill_names))}",
+            file=sys.stderr,
+            flush=True,
+        )
+    if automatic_skills:
+        method = "语义" if isinstance(skill_selector, SemanticSkillSelector) else (
+            "语义（词法回退）" if isinstance(skill_selector, HybridSkillSelector) else "词法"
+        )
+        print(
+            f"[Skill] {method}匹配：{', '.join(skill.name for skill in automatic_skills)}",
             file=sys.stderr,
             flush=True,
         )
@@ -502,6 +563,8 @@ def chat(
     approve_tool: Callable[[ToolCall], bool] | None = None,
     skill_catalog: SkillCatalog | None = None,
     skill_names: tuple[str, ...] = (),
+    auto_skills: bool = False,
+    skill_selector: SkillSelector | None = None,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
@@ -532,6 +595,8 @@ def chat(
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=auto_skills,
+                    skill_selector=skill_selector,
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
@@ -602,7 +667,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if (memory_admin or args.use_memory) and args.workspace is None:
         parser.error("记忆操作需要 --workspace。")
     if memory_admin and any((args.use_memory, args.retrieve_sessions, args.show_config, args.list_skills,
-                             args.workspace_init, args.workspace_info, args.session is not None, args.stream)):
+                             args.workspace_init, args.workspace_info, args.session is not None, args.stream,
+                             args.auto_skills, args.skill_matching, args.skill_embedding_model,
+                             args.skill_embedding_url, args.skill_threshold)):
         parser.error("请独立运行记忆管理命令。")
     if args.use_memory and (resolving or args.call_tool is not None or args.workspace_init
                             or args.workspace_info or args.list_skills):
@@ -653,14 +720,31 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--permissions-config 适用于单轮对话和 --chat。")
     if args.mcp_config is not None and (args.call_tool is not None or args.show_config or comparing):
         parser.error("--mcp-config 适用于单轮对话和 --chat。")
-    if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing):
-        parser.error("--list-skills 不能与输入、--call-tool、--chat 或 --compare-context 一起使用。")
-    if (args.list_skills or args.skills) and args.skills_dir is None and args.workspace is None:
-        parser.error("使用 --skill 或 --list-skills 时需要 --skills-dir 或 --workspace。")
-    if (args.skills_dir is not None or args.skills or args.list_skills) and (
+    if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing
+                             or args.auto_skills):
+        parser.error("--list-skills 不能与输入、--call-tool、--chat、--compare-context 或 --auto-skills 一起使用。")
+    if (args.list_skills or args.skills or args.auto_skills) and args.skills_dir is None and args.workspace is None:
+        parser.error("使用 --skill、--auto-skills 或 --list-skills 时需要 --skills-dir 或 --workspace。")
+    if (args.skills_dir is not None or args.skills or args.auto_skills or args.list_skills
+            or args.skill_matching is not None or args.skill_embedding_model is not None
+            or args.skill_embedding_url is not None or args.skill_threshold is not None) and (
         args.call_tool is not None or args.show_config or comparing
     ):
         parser.error("技能参数适用于对话和 --list-skills。")
+    if not args.auto_skills and any((
+        args.skill_matching is not None, args.skill_embedding_model is not None,
+        args.skill_embedding_url is not None, args.skill_threshold is not None,
+    )):
+        parser.error("--skill-matching、Embedding 参数和 --skill-threshold 需要 --auto-skills。")
+    if args.auto_skills and (resolving or memory_admin):
+        parser.error("--auto-skills 只适用于普通模型对话。")
+    if args.skill_threshold is not None and not 0.0 <= args.skill_threshold <= 1.0:
+        parser.error("--skill-threshold 必须在 0 到 1 之间。")
+    if args.skill_matching == "lexical" and any((
+        args.skill_embedding_model is not None, args.skill_embedding_url is not None,
+        args.skill_threshold is not None,
+    )):
+        parser.error("词法匹配不使用 Embedding 参数或 --skill-threshold。")
     if args.file_tools and (
         args.workspace is None or args.workspace_init or args.workspace_info or args.list_skills
     ):
@@ -674,7 +758,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         if args.workspace is None:
             parser.error("--workspace-init/--workspace-info 需要 --workspace。")
         if args.show_config or any((
-            args.list_skills, args.skills, args.skills_dir, args.session is not None,
+            args.list_skills, args.skills, args.skills_dir, args.auto_skills, args.skill_matching,
+            args.skill_embedding_model, args.skill_embedding_url, args.skill_threshold,
+            args.session is not None,
             args.run_log is not None, args.hooks_config is not None,
             args.permissions_config is not None, args.mcp_config is not None,
             args.stream, args.show_context,
@@ -787,7 +873,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 mcp_config = workspace.resolve_root_path(mcp_config, flag="--mcp-config")
             if skills_dirs is not None:
                 skills_dirs = tuple(workspace.resolve_root_path(path, flag="--skills-dir") for path in skills_dirs)
-            elif args.list_skills or skill_names:
+            elif args.list_skills or skill_names or args.auto_skills:
                 skills_dirs = (str(workspace.skills_dir),) if workspace.skills_dir.exists() else ()
         except (WorkspaceError, OSError, RuntimeError) as exc:
             print(f"工作区错误：{exc}", file=sys.stderr)
@@ -806,6 +892,37 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 for skill in skill_catalog.skills
             ], ensure_ascii=False, indent=2))
             return 0
+
+    skill_selector: SkillSelector | None = None
+    if args.auto_skills:
+        matching = args.skill_matching or "semantic"
+        try:
+            if matching == "lexical":
+                skill_selector = LexicalSkillSelector()
+            else:
+                provider = OllamaEmbeddingProvider(
+                    model=args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL,
+                    base_url=args.skill_embedding_url or DEFAULT_EMBEDDING_BASE_URL,
+                )
+                semantic_selector = SemanticSkillSelector(
+                    provider=provider,
+                    threshold=0.55 if args.skill_threshold is None else args.skill_threshold,
+                )
+                if matching == "hybrid":
+                    skill_selector = HybridSkillSelector(
+                        semantic=semantic_selector,
+                        lexical=LexicalSkillSelector(),
+                        on_fallback=lambda exc: print(
+                            f"[Skill] 本地语义匹配失败，显式回退到词法匹配：{exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        ),
+                    )
+                else:
+                    skill_selector = semantic_selector
+        except ValueError as exc:
+            print(f"技能匹配配置错误：{exc}", file=sys.stderr)
+            return 2
 
     system_prompt = _workspace_system_prompt(workspace, file_tools=args.file_tools)
     registry = build_default_tool_registry()
@@ -1007,6 +1124,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=args.auto_skills,
+                    skill_selector=skill_selector,
                     system_prompt=system_prompt,
                     retrieve=retrieve,
                     token_budget=token_budget,
@@ -1035,6 +1154,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     approve_tool=approve_tool,
                     skill_catalog=skill_catalog,
                     skill_names=skill_names,
+                    auto_skills=args.auto_skills,
+                    skill_selector=skill_selector,
                     system_prompt=system_prompt,
                     session_path=session_path,
                     retrieve=retrieve,
@@ -1053,6 +1174,15 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     except RunLogError as exc:
         print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
+    except EmbeddingError as exc:
+        model_name = args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL
+        print(
+            f"技能语义匹配失败：{exc}。请检查本地 Ollama 服务并自行安装模型（如 ollama pull {model_name}）；"
+            "本程序不会自动下载模型。也可显式使用 --skill-matching lexical 离线运行，"
+            "或用 hybrid 启用并提示词法回退。",
+            file=sys.stderr,
+        )
+        return 1
     except (ContextBudgetError, TokenBudgetError, HistorySummaryError, MemoryReadError) as exc:
         print(f"上下文组装失败：{exc}", file=sys.stderr)
         return 1
