@@ -25,7 +25,7 @@ from .context import (
 )
 from .context_strategies import (
     DEFAULT_CONTEXT_BUDGET, BudgetHistoryStrategy, ContextBudgetError,
-    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_retrieved_references,
+    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_project_rules, with_retrieved_references,
 )
 from .fake_model import respond
 from .file_tools import register_file_tools
@@ -35,6 +35,7 @@ from .mcp_client import MCPError, MCPServerConfig, MCPStdioClient
 from .memory import WorkspaceMemory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import ApprovalCallback, PermissionConfigError, PermissionPolicy
+from .project_rules import ProjectRulesError, load_project_rules
 from .python_tool import register_python_tool
 from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
@@ -359,6 +360,7 @@ def _compare_contexts(
     summarizer: HistorySummarizer,
     include_context: bool,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    project_rules: str | None = None,
     references: tuple[RetrievedReference, ...] = (),
     token_budget: TokenBudget | None = None,
 ) -> None:
@@ -366,7 +368,8 @@ def _compare_contexts(
     prior_turns = sum(isinstance(message, UserMessage) for message in session.messages)
     reports = []
     for name in context_strategies.names:
-        strategy = with_retrieved_references(_select_strategy(name, max_bytes, summarizer), references)
+        strategy = with_project_rules(_select_strategy(name, max_bytes, summarizer), project_rules)
+        strategy = with_retrieved_references(strategy, references)
         row: dict[str, object] = {"strategy": name}
         try:
             context = strategy.assemble(messages, system_prompt=system_prompt, tools=tools.definitions)
@@ -989,6 +992,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 2
 
     system_prompt = _workspace_system_prompt(workspace, file_tools=args.file_tools)
+    project_rules = None
+    if workspace is not None and args.call_tool is None and not resolving:
+        try:
+            loaded_rules = load_project_rules(workspace.root)
+        except ProjectRulesError as exc:
+            print(f"项目规则加载失败：{exc}", file=sys.stderr)
+            return 2
+        if loaded_rules is not None:
+            project_rules = loaded_rules.content
+            print(f"[项目规则] 已加载 {str(loaded_rules.path)!r}（{loaded_rules.byte_size} 字节）",
+                  file=sys.stderr, flush=True)
     registry = build_default_tool_registry()
     if args.file_tools:
         assert workspace is not None
@@ -1087,6 +1101,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             _compare_contexts(
                 session, prompt, tools=registry, max_bytes=max_bytes,
                 summarizer=summarizer, include_context=args.show_context, system_prompt=system_prompt,
+                project_rules=project_rules,
                 references=retrieve(prompt) if retrieve is not None else (),
                 token_budget=token_budget,
             )
@@ -1098,7 +1113,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 1
         return 0
 
-    strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
+    strategy = with_project_rules(_select_strategy(config.context_strategy, max_bytes, summarizer), project_rules)
     output_limit = token_budget.output if token_budget is not None else None
     model: Model
     if config.provider == "deepseek":

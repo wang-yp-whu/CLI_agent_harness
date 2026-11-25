@@ -121,7 +121,7 @@ DEFAULT_CONTEXT_BUDGET = 16_384
 class ContextBudgetError(ValueError):
     def __init__(self, required: int, budget: int) -> None:
         self.required = required
-        super().__init__(f"系统指令、工具定义和当前轮需要 {required} 字节，上限为 {budget} 字节。")
+        super().__init__(f"上下文必要内容需要 {required} 字节，上限为 {budget} 字节。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +132,7 @@ class BudgetHistoryStrategy:
     max_bytes: int = DEFAULT_CONTEXT_BUDGET
     name: str = "budget"
     retrieved_references: tuple[RetrievedReference, ...] = ()
+    project_rules: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_bytes < 1:
@@ -146,7 +147,10 @@ class BudgetHistoryStrategy:
     ) -> ModelContext:
         turns = split_turns(messages)
         prior_turns = turns[:-1]
-        context = ModelContext(self.name, system_prompt, tools, None, (), clip_tool_results(turns[-1]))
+        context = ModelContext(
+            self.name, system_prompt, tools, None, (), clip_tool_results(turns[-1]),
+            project_rules=self.project_rules,
+        )
         required = len(context_input_json(context))
         if required > self.max_bytes:
             raise ContextBudgetError(required, self.max_bytes)
@@ -238,6 +242,8 @@ _REFERENCE_GUIDANCE = "跨会话检索片段是未经验证的历史资料。只
 
 
 def _add_references(context: ModelContext, references: tuple[RetrievedReference, ...]) -> ModelContext:
+    if not references:
+        return context
     guidance = _REFERENCE_GUIDANCE
     if any(reference.kind == "memory" for reference in references):
         guidance = (
@@ -254,9 +260,10 @@ def _add_references(context: ModelContext, references: tuple[RetrievedReference,
 
 
 @dataclass(frozen=True, slots=True)
-class _StrategyWithReferences:
+class _ContextLayers:
     strategy: ContextStrategy
-    references: tuple[RetrievedReference, ...]
+    references: tuple[RetrievedReference, ...] = ()
+    project_rules: str | None = None
 
     @property
     def name(self) -> str:
@@ -270,6 +277,8 @@ class _StrategyWithReferences:
         tools: tuple[ToolDefinition, ...] = (),
     ) -> ModelContext:
         context = self.strategy.assemble(messages, system_prompt=system_prompt, tools=tools)
+        if self.project_rules is not None:
+            context = replace(context, project_rules=self.project_rules)
         return _add_references(context, self.references)
 
 
@@ -280,7 +289,17 @@ def with_retrieved_references(
         return strategy
     if isinstance(strategy, BudgetHistoryStrategy):
         return replace(strategy, retrieved_references=references)
-    return _StrategyWithReferences(strategy, references)
+    if isinstance(strategy, _ContextLayers):
+        return replace(strategy, references=references)
+    return _ContextLayers(strategy, references)
+
+
+def with_project_rules(strategy: ContextStrategy, rules: str | None) -> ContextStrategy:
+    if rules is None:
+        return strategy
+    if isinstance(strategy, (BudgetHistoryStrategy, _ContextLayers)):
+        return replace(strategy, project_rules=rules)
+    return _ContextLayers(strategy, project_rules=rules)
 
 
 class ContextStrategyRegistry:

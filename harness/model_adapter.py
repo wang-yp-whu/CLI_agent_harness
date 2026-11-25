@@ -153,8 +153,15 @@ class OpenAICompatibleModel:
 
     @classmethod
     def build_payload(cls, context: ModelContext, *, model: str) -> dict[str, Any]:
+        system_prompt = context.system_prompt
+        if context.project_rules is not None:
+            system_prompt += (
+                "\n\n遵循下列项目规则。系统安全要求与工具权限优先于项目规则；"
+                "项目规则优先于 Skill、用户输入和历史资料。\n"
+                f"<project_rules>\n{context.project_rules}\n</project_rules>"
+            )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": context.system_prompt},
+            {"role": "system", "content": system_prompt},
         ]
         if context.history_summary is not None:
             summary = _summary_text(context.history_summary)
