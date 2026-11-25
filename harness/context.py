@@ -41,7 +41,7 @@ class HistorySummary:
 class RetrievedReference:
     source: str
     excerpt: str
-    kind: Literal["session", "memory"] = "session"
+    kind: Literal["session", "memory", "task_state"] = "session"
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +120,8 @@ def context_json_fields(value: object) -> dict[str, object]:
         del values["retrieved_references"]
     if isinstance(value, RetrievedReference) and value.kind == "session":
         del values["kind"]
+    if isinstance(value, ToolResultMessage):
+        del values["receipt"]
     if isinstance(value, (UserMessage, AssistantMessage, ToolResultMessage)):
         return {"role": value.role, **values}
     return values

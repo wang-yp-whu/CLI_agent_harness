@@ -120,7 +120,8 @@ def register_python_tool(registry: ToolRegistry, workspace: Workspace) -> None:
         job = {key: arguments[key] for key in ("function", "args", "expected")}
         if len(json.dumps(job, ensure_ascii=False).encode("utf-8")) > 8192:
             raise ValueError("测试参数与预期结果不能超过 8 KiB。")
-        return {"path": path, **_run({**job, "source": files.python_source(path)})}
+        source, location = files.python_source(path)
+        return {**location, **_run({**job, "source": source})}
 
     # A JSON string supports mixed or nested arguments without extending the schema subset.
     def validate(arguments: dict[str, JSONValue]) -> JSONValue:
@@ -139,4 +140,4 @@ def register_python_tool(registry: ToolRegistry, workspace: Workspace) -> None:
             "function": {"type": "string", "description": "要调用的公开函数名。"},
             "case_json": {"type": "string", "description": '例如 {"args":[[2,1]],"expected":[1,2]}。'},
         }, "required": ["path", "function", "case_json"], "additionalProperties": False,
-    }), validate, requires_approval=True)
+    }), validate, requires_approval=True, effect="external", verifies_file=True)

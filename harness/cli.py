@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from time import perf_counter
 
-from .agent_loop import AgentLoop, AgentRunResult, CheckpointError, Model, RunFields, has_resumable_turn, pending_tools
+from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields, has_resumable_turn
 from .embeddings import (
     DEFAULT_EMBEDDING_BASE_URL, DEFAULT_EMBEDDING_MODEL, EmbeddingError, OllamaEmbeddingProvider,
 )
@@ -38,13 +38,14 @@ from .permissions import ApprovalCallback, PermissionConfigError, PermissionPoli
 from .python_tool import register_python_tool
 from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, open_run_log
-from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
+from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
 from .skills import Skill, SkillCatalog, SkillError
 from .skill_matching import (
     HybridSkillSelector, LexicalSkillSelector, SemanticSkillSelector, SkillSelector,
 )
 from .tools import ToolRegistry, build_default_tool_registry
+from .task_state import CheckpointError, pending_tools, task_state
 from .token_budget import ESTIMATOR, BudgetReport, BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
 from .web_search import register_web_search_tool
@@ -128,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="从 --session 中恢复最近一个未完成的回合。",
     )
     input_mode.add_argument("--pending-tools", action="store_true", help="列出 --session 中状态未知的工具调用。")
+    input_mode.add_argument("--task-status", action="store_true", help="以 JSON 查看 --session 最近一轮的任务状态。")
     input_mode.add_argument("--resolve-tool", metavar="CALL_ID", help="为首个待核对调用记录人工核对结果。")
     input_mode.add_argument("--memory-list", action="store_true", help="列出工作区的结构化记忆。")
     input_mode.add_argument("--memory-set", metavar="KEY", help="写入或更新工作区记忆。")
@@ -447,11 +449,13 @@ def reply_to_user(
         hooks.emit(HookEvent.USER_INPUT)
     if prompt is not None:
         session.append(UserMessage(prompt))
+    references = (task_state(session).reference(),) if prompt is None else ()
     if retrieve is not None:
         query = prompt if prompt is not None else next(
             message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
         )
-        strategy = with_retrieved_references(strategy, retrieve(query))
+        references += retrieve(query)
+    strategy = with_retrieved_references(strategy, references)
     active_skills: tuple[Skill, ...] = ()
     automatic_skills: tuple[Skill, ...] = ()
     if skill_catalog is not None:
@@ -544,7 +548,7 @@ def reply_to_user(
             name = fields["tool"] or "未知工具"
             status = "处理中" if event == "tool_start" else {
                 "ok": "完成", "error": "失败", "cancelled": "已取消", "blocked": "已拦截",
-                "denied": "权限拒绝", "approval_denied": "审批拒绝",
+                "denied": "权限拒绝", "approval_denied": "审批拒绝", "duplicate_skipped": "已跳过重复操作",
             }[fields["status"]]
             print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
 
@@ -674,6 +678,13 @@ def call_tool(registry: ToolRegistry, name: str, raw_arguments: str) -> int:
     return 0
 
 
+def _session_target(path: str) -> Path:
+    target = Path(path).expanduser().resolve()
+    if not path.strip() or target.is_dir() or target.name.casefold().endswith(".harness.lock"):
+        raise SessionPersistenceError("--session 需要一个会话文件路径，且不能使用 .harness.lock 后缀。")
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
     with ExitStack() as resources:
@@ -683,6 +694,23 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, resources: ExitStack) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.task_status:
+        allowed = {"task_status", "session", "workspace"}
+        defaults = vars(parser.parse_args([]))
+        if args.session is None or any(value != defaults[name] for name, value in vars(args).items()
+                                       if name not in allowed):
+            parser.error("--task-status 需要 --session，只能额外指定 --workspace。")
+        try:
+            path = args.session
+            if args.workspace is not None:
+                path = Workspace.open(args.workspace).resolve_session_path(path)
+            target = _session_target(path)
+            print(task_state(load_session(target, missing_ok=False)).as_json())
+            return 0
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"任务状态读取失败：{exc}", file=sys.stderr)
+            return 2
 
     try:
         config = RuntimeConfig(
@@ -998,9 +1026,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     try:
         if session_path is not None and not comparing:
-            target = Path(session_path).expanduser().resolve()
-            if not session_path.strip() or target.is_dir() or target.name.casefold().endswith(".harness.lock"):
-                raise SessionPersistenceError("--session 需要一个会话文件路径，且不能使用 .harness.lock 后缀。")
+            target = _session_target(session_path)
             if (args.resume or resolving) and not target.exists():
                 raise CheckpointError("没有可恢复的未完成回合。")
             session_path = str(target)
@@ -1019,7 +1045,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     or not resolution["content"].strip() or len(resolution["content"]) > 8192):
                 raise CheckpointError("核对结果需要非空 content（最多 8192 字符）和布尔值 is_error。")
             session.append(ToolResultMessage(calls[0].id, "[用户人工核对结果] " + resolution["content"],
-                                             resolution["is_error"]))
+                                             resolution["is_error"], ToolReceipt(
+                                                 "human", "error" if resolution["is_error"] else "ok",
+                                             )))
             save_session(session, session_path)
             print("已记录核对结果。全部调用核对后，可用 --session PATH --resume 继续。")
             return 0

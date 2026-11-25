@@ -317,7 +317,7 @@ class MCPStdioClient:
             raise MCPConfigError("MCP tool_effects 引用了未发现的工具，请核对原始工具名。")
         for name, definition, approval in definitions:
             registry.register(definition, lambda arguments, remote=name: self.call_tool(remote, arguments),
-                              requires_approval=approval)
+                              requires_approval=approval, effect="external" if approval else "external_read")
         return tuple(definition.name for _, definition, _ in definitions)
 
     def call_tool(self, name: str, arguments: dict[str, JSONValue]) -> JSONValue:
