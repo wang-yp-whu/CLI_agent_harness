@@ -57,7 +57,7 @@ def register_web_search_tool(registry: ToolRegistry, *, api_key: str) -> None:
             },
         ),
         lambda arguments: _search_web(arguments, api_key=api_key),
-        requires_approval=True,
+        requires_approval=True, effect="external_read",
     )
 
 

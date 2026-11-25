@@ -172,14 +172,14 @@ class WorkspaceFiles:
             "line_truncated": clipped_line,
         }
 
-    def python_source(self, path: str) -> str:
+    def python_source(self, path: str) -> tuple[str, dict[str, str]]:
         parts = self._path(path)
         if Path(parts[-1]).suffix != ".py":
             raise ValueError("只能验证工作区内的 .py 文件。")
         with self._directory(parts[:-1]) as descriptor:
             source, _ = _read_text(descriptor, parts[-1])
             self._verify_directory(parts[:-1], descriptor)
-        return source
+        return source, self._location(parts)
 
     def search_text(self, args: dict[str, JSONValue]) -> JSONValue:
         start = self._path(args.get("path", "."), directory=True)
@@ -530,9 +530,9 @@ def register_file_tools(registry: ToolRegistry, workspace: Workspace) -> None:
             "required": required, "additionalProperties": False,
         })
         if write:
-            registry.register(definition, prepare=handler)
+            registry.register(definition, prepare=handler, effect="workspace_write")
         else:
-            registry.register(definition, handler)
+            registry.register(definition, handler, effect="none")
 
     add(files.list_dir, "分页列出工作区目录（默认根目录）。truncated 表示扫描上限内的列表不完整。", {
         "offset": {"type": "integer", "description": "从 0 开始。下一页请使用 next_offset。"},

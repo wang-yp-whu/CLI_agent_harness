@@ -7,12 +7,14 @@ import os
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .session import AssistantMessage, JSONValue, Message, Session, ToolCall, ToolResultMessage, UserMessage
+from .session import AssistantMessage, JSONValue, Message, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 
-SESSION_FORMAT_VERSION = 1
+SESSION_FORMAT_VERSION = 2
 
 
 class SessionPersistenceError(ValueError):
@@ -48,7 +50,7 @@ def lock_session(path: str | os.PathLike[str]) -> Iterator[None]:
         os.close(descriptor)
 
 
-def load_session(path: str | os.PathLike[str], *, max_bytes: int | None = None) -> Session:
+def load_session(path: str | os.PathLike[str], *, max_bytes: int | None = None, missing_ok: bool = True) -> Session:
     """Load a session from a versioned JSON document."""
     session_path = Path(path).expanduser()
     try:
@@ -61,8 +63,10 @@ def load_session(path: str | os.PathLike[str], *, max_bytes: int | None = None) 
             if len(raw) > max_bytes:
                 raise ValueError(f"会话文件超过 {max_bytes} 字节。")
             value = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-    except FileNotFoundError:
-        return Session()
+    except FileNotFoundError as exc:
+        if missing_ok:
+            return Session()
+        raise SessionPersistenceError(f"会话文件不存在：{session_path}") from exc
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise SessionPersistenceError(f"无法读取会话文件 {session_path}：{_reason(exc)}") from exc
 
@@ -78,10 +82,12 @@ def save_session(session: Session, path: str | os.PathLike[str]) -> None:
     if not session_path.name:
         raise SessionPersistenceError("会话路径不能为空。")
 
+    checkpoint = datetime.now(UTC).isoformat(timespec="milliseconds")
     try:
-        save_private_json(session_path, _encode_session(session))
+        save_private_json(session_path, _encode_session(session, checkpoint))
     except (OSError, TypeError, ValueError) as exc:
         raise SessionPersistenceError(f"无法保存会话文件 {session_path}：{_reason(exc)}") from exc
+    session.last_checkpoint = checkpoint
 
 
 def save_private_json(path: Path, document: dict[str, JSONValue]) -> None:
@@ -102,29 +108,32 @@ def save_private_json(path: Path, document: dict[str, JSONValue]) -> None:
             Path(temporary_path).unlink(missing_ok=True)
 
 
-def _encode_session(session: Session) -> dict[str, JSONValue]:
+def _encode_session(session: Session, checkpoint: str) -> dict[str, JSONValue]:
     return {
         "version": SESSION_FORMAT_VERSION,
         "messages": [_encode_message(message) for message in session.messages],
+        "last_checkpoint": checkpoint,
     }
 
 
 def _decode_session(value: object) -> Session:
     document = _object(value, "顶层")
-    if set(document) != {"version", "messages"}:
-        raise SessionPersistenceError("顶层必须只包含 version 和 messages。")
-    if document["version"] != SESSION_FORMAT_VERSION:
+    version = document.get("version")
+    if type(version) is not int or version not in {1, SESSION_FORMAT_VERSION}:
         raise SessionPersistenceError(
-            f"不支持的版本 {document['version']!r}，当前版本为 {SESSION_FORMAT_VERSION}。"
+            f"不支持的版本 {version!r}，当前版本为 {SESSION_FORMAT_VERSION}。"
         )
+    _require_keys(document, {"version", "messages"} if version == 1 else {"version", "messages", "last_checkpoint"})
     raw_messages = document["messages"]
     if not isinstance(raw_messages, list):
         raise SessionPersistenceError("messages 必须是数组。")
 
     session = Session()
+    if version != 1:
+        session.last_checkpoint = _string(document["last_checkpoint"], "last_checkpoint")
     for index, raw_message in enumerate(raw_messages):
         try:
-            session.append(_decode_message(raw_message))
+            session.append(_decode_message(raw_message, version=version))
         except SessionPersistenceError as exc:
             raise SessionPersistenceError(f"messages[{index}]：{exc}") from exc
     return session
@@ -148,11 +157,12 @@ def _encode_message(message: Message) -> dict[str, JSONValue]:
             "tool_call_id": message.tool_call_id,
             "content": message.content,
             "is_error": message.is_error,
+            "receipt": asdict(message.receipt) if message.receipt is not None else None,
         }
     raise SessionPersistenceError(f"不支持的消息类型 {type(message).__name__}。")
 
 
-def _decode_message(value: object) -> Message:
+def _decode_message(value: object, *, version: int) -> Message:
     message = _object(value, "消息")
     role = message.get("role")
     if role == "user":
@@ -166,15 +176,35 @@ def _decode_message(value: object) -> Message:
         calls = tuple(_decode_tool_call(raw_call, index) for index, raw_call in enumerate(raw_calls))
         return AssistantMessage(content=_string(message["content"], "content"), tool_calls=calls)
     if role == "tool":
-        _require_keys(message, {"role", "tool_call_id", "content", "is_error"})
+        keys = {"role", "tool_call_id", "content", "is_error"}
+        _require_keys(message, keys if version == 1 else keys | {"receipt"})
         if not isinstance(message["is_error"], bool):
             raise SessionPersistenceError("tool.is_error 必须是布尔值。")
         return ToolResultMessage(
             tool_call_id=_string(message["tool_call_id"], "tool_call_id"),
             content=_string(message["content"], "content"),
             is_error=message["is_error"],
+            receipt=_decode_receipt(message.get("receipt")),
         )
     raise SessionPersistenceError("role 必须是 user、assistant 或 tool。")
+
+
+def _decode_receipt(value: object) -> ToolReceipt | None:
+    if value is None:
+        return None
+    receipt = _object(value, "receipt")
+    _require_keys(receipt, {"source", "status", "effect", "path", "verified"})
+    source = _string(receipt["source"], "receipt.source")
+    status = _string(receipt["status"], "receipt.status")
+    effect = _string(receipt["effect"], "receipt.effect")
+    path, verified = receipt["path"], receipt["verified"]
+    if (source not in {"runtime", "human"}
+            or status not in {"ok", "error", "blocked", "denied", "approval_denied", "duplicate_skipped"}
+            or effect not in {"none", "workspace_write", "external", "external_read", "unknown"}
+            or (path is not None and not isinstance(path, str)) or type(verified) is not bool
+            or (verified and (source != "runtime" or status != "ok" or not path))):
+        raise SessionPersistenceError("工具执行记录格式无效。")
+    return ToolReceipt(source, status, effect, path, verified)
 
 
 def _decode_tool_call(value: object, index: int) -> ToolCall:

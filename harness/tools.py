@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 
 from .permissions import ApprovalCallback, denied_tool_result
-from .session import JSONValue, ToolCall, ToolResultMessage
+from .session import JSONValue, ToolCall, ToolEffect, ToolReceipt, ToolResultMessage
 
 
 ToolHandler = Callable[[dict[str, JSONValue]], JSONValue]
@@ -37,6 +37,8 @@ class RegisteredTool:
     handler: ToolHandler | None
     requires_approval: bool = False
     prepare: PrepareTool | None = None
+    effect: ToolEffect = "unknown"
+    verifies_file: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,7 @@ class ToolRegistry:
     def register(
         self, definition: ToolDefinition, handler: ToolHandler | None = None, *,
         requires_approval: bool = False, prepare: PrepareTool | None = None,
+        effect: ToolEffect = "unknown", verifies_file: bool = False,
     ) -> None:
         if (handler is None) == (prepare is None):
             raise ValueError("工具须注册执行函数或审批预览函数，二选一。")
@@ -74,7 +77,7 @@ class ToolRegistry:
         if definition.parameters.get("type") != "object":
             raise ValueError("工具参数 schema 的顶层 type 必须是 object。")
         self._tools[definition.name] = RegisteredTool(
-            definition, handler, requires_approval or prepare is not None, prepare,
+            definition, handler, requires_approval or prepare is not None, prepare, effect, verifies_file,
         )
 
     def requires_approval(self, name: str) -> bool:
@@ -89,7 +92,7 @@ class ToolRegistry:
     ) -> ToolExecution:
         tool = self._tools.get(call.name)
         if tool is None:
-            return ToolExecution(self._error(call, f"未知工具：{call.name}"), "error")
+            return self._failure(call, ValueError(f"未知工具：{call.name}"))
 
         try:
             self._validate_arguments(tool.definition.parameters, call.arguments)
@@ -101,7 +104,7 @@ class ToolRegistry:
             preview = prepared.preview if prepared is not None else None
             if approve is None or not approve(call, preview):
                 content, _ = denied_tool_result(call, "审批未通过：用户未批准。")
-                return ToolExecution(self._error(call, content), "approval_denied")
+                return ToolExecution(self._error(call, content, "approval_denied"), "approval_denied")
 
         try:
             if prepared is not None:
@@ -112,21 +115,29 @@ class ToolRegistry:
             self._ensure_json_value(result, path="工具结果")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         except Exception as exc:  # Keep tool failures inside the structured tool-result channel.
-            return self._failure(call, exc)
+            return self._failure(call, exc, effect=tool.effect)
 
+        raw_path = (result.get("absolute_path", result.get("path"))
+                    if isinstance(result, dict) and (tool.effect == "workspace_write" or tool.verifies_file) else None)
+        path = raw_path if isinstance(raw_path, str) else None
+        if tool.verifies_file and isinstance(result, dict) and result.get("cleanup_unconfirmed"):
+            return self._failure(call, ValueError(f"无法确认验证容器已清理：{result['cleanup_unconfirmed']}"),
+                                 effect=tool.effect)
+        verified = bool(tool.verifies_file and path and isinstance(result, dict) and result.get("matched") is True
+                        and result.get("exit_code") == 0 and result.get("status") == "exited")
         return ToolExecution(
-            ToolResultMessage(tool_call_id=call.id, content=content),
+            ToolResultMessage(call.id, content, receipt=ToolReceipt("runtime", "ok", tool.effect, path, verified)),
             "ok", prepared.log_fields if prepared is not None else None,
         )
 
     @classmethod
-    def _failure(cls, call: ToolCall, exc: Exception) -> ToolExecution:
+    def _failure(cls, call: ToolCall, exc: Exception, *, effect: ToolEffect = "none") -> ToolExecution:
         message = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"工具 {call.name!r} 执行失败：{exc}"
-        return ToolExecution(cls._error(call, message), "error")
+        return ToolExecution(cls._error(call, message, "error", effect), "error")
 
     @staticmethod
-    def _error(call: ToolCall, message: str) -> ToolResultMessage:
-        return ToolResultMessage(tool_call_id=call.id, content=message, is_error=True)
+    def _error(call: ToolCall, message: str, status: str, effect: ToolEffect = "none") -> ToolResultMessage:
+        return ToolResultMessage(call.id, message, True, ToolReceipt("runtime", status, effect))
 
     @classmethod
     def _validate_schema(cls, schema: object, *, path: str) -> None:
@@ -232,7 +243,7 @@ def build_default_tool_registry() -> ToolRegistry:
                 "additionalProperties": False,
             },
         ),
-        lambda arguments: arguments["a"] + arguments["b"],
+        lambda arguments: arguments["a"] + arguments["b"], effect="none",
     )
     registry.register(
         ToolDefinition(
@@ -245,7 +256,7 @@ def build_default_tool_registry() -> ToolRegistry:
                 "additionalProperties": False,
             },
         ),
-        _text_stats,
+        _text_stats, effect="none",
     )
     registry.register(
         ToolDefinition(
@@ -272,7 +283,7 @@ def build_default_tool_registry() -> ToolRegistry:
                 "additionalProperties": False,
             },
         ),
-        _sort_numbers,
+        _sort_numbers, effect="none",
     )
     return registry
 

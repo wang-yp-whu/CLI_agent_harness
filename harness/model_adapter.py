@@ -164,7 +164,11 @@ class OpenAICompatibleModel:
             references = json.dumps(
                 context.retrieved_references, ensure_ascii=False, default=context_json_fields,
             )
-            label = "记忆与跨会话参考资料" if any(ref.kind == "memory" for ref in context.retrieved_references) else "跨会话检索参考资料"
+            kinds = {ref.kind for ref in context.retrieved_references}
+            if "task_state" in kinds:
+                label = "恢复状态与参考资料"
+            else:
+                label = "记忆与跨会话参考资料" if "memory" in kinds else "跨会话检索参考资料"
             messages.append({"role": "user", "content": f"{label}（JSON）：\n{references}"})
         for turn in (*context.recent_turns, context.current_turn):
             messages.extend(cls._message_to_api(message) for message in turn)

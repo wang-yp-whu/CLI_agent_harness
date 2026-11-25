@@ -1,10 +1,22 @@
 """Provider-independent messages and in-memory conversation history."""
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
+type ToolEffect = Literal["none", "workspace_write", "external", "external_read", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolReceipt:
+    """Local execution evidence, not part of the model's tool-result protocol."""
+
+    source: Literal["runtime", "human"]
+    status: str
+    effect: ToolEffect = "unknown"
+    path: str | None = None
+    verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +48,7 @@ class ToolResultMessage:
     tool_call_id: str
     content: str
     is_error: bool = False
+    receipt: ToolReceipt | None = None
 
 
 type Message = UserMessage | AssistantMessage | ToolResultMessage
@@ -46,6 +59,7 @@ class Session:
 
     def __init__(self) -> None:
         self._messages: list[Message] = []
+        self.last_checkpoint: str | None = None
 
     @property
     def messages(self) -> tuple[Message, ...]:

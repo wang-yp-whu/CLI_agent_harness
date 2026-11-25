@@ -1,15 +1,17 @@
 """Provider-independent model/tool orchestration loop."""
 
+import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
-from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext, split_turns
+from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext
 from .hooks import HookEvent, Hooks
 from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
-from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
+from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
+from .task_state import CheckpointError, pending_tools, settled_effectful_calls
 from .tools import ToolRegistry
 
 
@@ -21,38 +23,8 @@ CheckpointWriter = Callable[[Session], None]
 StopReason = Literal["final_answer", "max_rounds"]
 
 
-class CheckpointError(ValueError):
-    """The saved turn cannot safely continue."""
-
-
-def pending_tools(session: Session) -> tuple[ToolCall, ...]:
-    """Validate the latest turn and return its unresolved calls in execution order."""
-    messages = session.messages
-    if not messages:
-        return ()
-    try:
-        turn = split_turns(messages)[-1]
-    except ValueError as exc:
-        raise CheckpointError(str(exc)) from exc
-
-    cursor = 1
-    while cursor < len(turn):
-        reply = turn[cursor]
-        cursor += 1
-        if not isinstance(reply, AssistantMessage):
-            raise CheckpointError("最近一轮的消息顺序无效。")
-        if not reply.tool_calls:
-            if cursor != len(turn):
-                raise CheckpointError("最终答复后存在意外消息。")
-            return ()
-        for index, call in enumerate(reply.tool_calls):
-            if cursor == len(turn):
-                return reply.tool_calls[index:]
-            result = turn[cursor]
-            if not isinstance(result, ToolResultMessage) or result.tool_call_id != call.id:
-                raise CheckpointError("工具结果与请求不匹配，无法安全恢复。")
-            cursor += 1
-    return ()
+def _call_key(call: ToolCall) -> tuple[str, str]:
+    return call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
 
 
 def has_resumable_turn(session: Session) -> bool:
@@ -113,6 +85,7 @@ class AgentLoop:
                 raise CheckpointError("没有可恢复的未完成回合。")
         elif not session.messages or not isinstance(session.messages[-1], UserMessage):
             raise ValueError("Agent Loop 必须从一条新的用户消息开始。")
+        settled = {_call_key(call) for call in settled_effectful_calls(session)} if resume else set()
 
         def checkpoint() -> None:
             if on_checkpoint is not None:
@@ -148,6 +121,8 @@ class AgentLoop:
                     reply = self.model(context)
                     if not isinstance(reply, AssistantMessage):
                         raise TypeError("模型必须返回 AssistantMessage。")
+                    if len({call.id for call in reply.tool_calls}) != len(reply.tool_calls):
+                        raise CheckpointError("模型回复包含重复的工具调用 ID，未执行本批工具。")
                 stop_reason = "error"
                 session.append(reply)
                 checkpoint()
@@ -169,11 +144,18 @@ class AgentLoop:
                     with _observe_call(on_event, "tool", fields) as outcome:
                         status = "error"
                         try:
-                            if self.hooks is not None and not self.hooks.before_tool(tool_name):
+                            if resume and _call_key(call) in settled:
+                                status = "duplicate_skipped"
+                                tool_result = ToolResultMessage(
+                                    call.id, "恢复时跳过与检查点完全相同的操作，请参考已保存的结果。", True,
+                                    ToolReceipt("runtime", status, "none"),
+                                )
+                            elif self.hooks is not None and not self.hooks.before_tool(tool_name):
                                 tool_result = ToolResultMessage(
                                     tool_call_id=call.id,
                                     content=f"工具 {tool_name} 已被 Hook 拦截。",
                                     is_error=True,
+                                    receipt=ToolReceipt("runtime", "blocked", "none"),
                                 )
                                 status = "blocked"
                             else:
@@ -182,6 +164,7 @@ class AgentLoop:
                                     content, is_error = denied_tool_result(call, permission.reason or "权限策略拒绝。")
                                     tool_result = ToolResultMessage(
                                         tool_call_id=call.id, content=content, is_error=is_error,
+                                        receipt=ToolReceipt("runtime", "denied", "none"),
                                     )
                                     status = "denied"
                                 else:
@@ -192,6 +175,13 @@ class AgentLoop:
                                     tool_result, status = execution.result, execution.status
                                     if execution.log_fields is not None:
                                         outcome.update(execution.log_fields)
+                                    receipt = tool_result.receipt
+                                    if (on_checkpoint is not None and receipt is not None and receipt.status == "error"
+                                            and receipt.effect in {"workspace_write", "external", "unknown"}):
+                                        outcome.update(is_error=True, status=status)
+                                        raise CheckpointError(
+                                            f"工具 {tool_name} 执行报错，副作用可能已发生。请用 --pending-tools 查看并人工核对。"
+                                        )
                             outcome.update(is_error=tool_result.is_error, status=status)
                             session.append(tool_result)
                             checkpoint()
