@@ -43,7 +43,10 @@ class TokenBudgetTests(unittest.TestCase):
         self.assertEqual(fitted.current_turn[:2], (user, call))
         self.assertEqual(fitted.current_turn[-1].tool_call_id, "call-one")
         self.assertTrue(fitted.current_turn[-1].is_error)
-        self.assertTrue(report["dropped_summary"])
+        self.assertFalse(report["dropped_summary"])
+        self.assertTrue(report["summary_preserved"])
+        self.assertTrue(report["summary_clipped"])
+        self.assertTrue(fitted.history_summary.content)
         self.assertEqual((report["dropped_references"], report["dropped_turns"], report["clipped_results"]), (1, 1, 1))
         self.assertLessEqual(report["estimated_input"], report["input_limit"])
         self.assertEqual(context.current_turn[-1], result)
@@ -55,6 +58,20 @@ class TokenBudgetTests(unittest.TestCase):
         fitted, report = TokenBudget(600, 100).fit(context)
         self.assertEqual(fitted.recent_turns, recent)
         self.assertEqual(report["dropped_references"], 1)
+
+    def test_keeps_task_state_reference_before_ordinary_references(self):
+        context = ModelContext(
+            "test", "fixed", (), HistorySummary(content="old" * 100), (),
+            (UserMessage("now"),),
+            (
+                RetrievedReference("checkpoint", "state", "task_state"),
+                RetrievedReference("past", "ref" * 200),
+            ),
+        )
+        fitted, report = TokenBudget(700, 100).fit(context)
+        self.assertEqual([reference.kind for reference in fitted.retrieved_references], ["task_state"])
+        self.assertEqual(report["dropped_references"], 1)
+        self.assertTrue(report["summary_preserved"])
 
     def test_rejection_explains_essential_input(self):
         context = ModelContext("test", "fixed", build_default_tool_registry().definitions, None, (),

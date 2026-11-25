@@ -508,8 +508,9 @@ def reply_to_user(
             budget_stats = stats
             print(f"[预算] 输入估算 {stats['estimated_before']} → {stats['estimated_input']} / "
                   f"{stats['input_limit']} tokens · 生成预留 {stats['reserved_output']} · "
-                  f"移除历史 {stats['dropped_turns']} 轮、摘要 {int(stats['dropped_summary'])}、"
-                  f"参考 {stats['dropped_references']} 条 · 裁剪工具结果 {stats['clipped_results']} 条",
+                  f"移除历史 {stats['dropped_turns']} 轮、参考 {stats['dropped_references']} 条 · "
+                  f"摘要{'压缩' if stats['summary_clipped'] else '保留'}、"
+                  f"裁剪工具结果 {stats['clipped_results']} 条",
                   file=sys.stderr)
             if log_event is not None:
                 log_event("context_budget", {**stats, "round": round_number + 1})
