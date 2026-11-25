@@ -26,6 +26,11 @@ type UsageObserver = Callable[[int | None, int | None], None]
 class ModelAdapterError(RuntimeError):
     """A model request failed or returned an invalid response."""
 
+    def __init__(self, message: str, *, reason: str = "invalid_response", http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.http_status = http_status
+
 
 class OpenAICompatibleModel:
     """Translate harness messages to and from OpenAI Chat Completions JSON."""
@@ -44,6 +49,7 @@ class OpenAICompatibleModel:
         self.timeout = timeout
         self.on_usage = on_usage
         self.max_output_tokens = max_output_tokens
+        self.last_usage: tuple[int | None, int | None] = (None, None)
         self._stream_usage_supported = True
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
@@ -61,11 +67,16 @@ class OpenAICompatibleModel:
 
     def stream(self, context: ModelContext, on_text: Callable[[str], None]) -> AssistantMessage:
         """Emit text deltas while building one assistant message for the loop."""
-        message = None
-        include_usage = self.on_usage is not None and self._stream_usage_supported
+        usage_response = None
+
+        def capture_usage(usage: object) -> None:
+            nonlocal usage_response
+            usage_response = {"usage": usage}
+
+        include_usage = self._stream_usage_supported
         try:
             try:
-                message = self._read_stream(context, on_text, include_usage=include_usage)
+                message = self._read_stream(context, on_text, include_usage=include_usage, on_usage=capture_usage)
             except ModelAdapterError as exc:
                 # Retry only when the server rejected the optional field before streaming.
                 cause = exc.__cause__
@@ -73,25 +84,26 @@ class OpenAICompatibleModel:
                         and re.search(r"stream_options|include_usage", str(exc), re.IGNORECASE)):
                     raise
                 self._stream_usage_supported = False
-                message = self._read_stream(context, on_text, include_usage=False)
+                message = self._read_stream(context, on_text, include_usage=False, on_usage=capture_usage)
             return self._parse_message(message)
         finally:
-            self._record_usage(message)
+            self._record_usage(usage_response)
 
     def _read_stream(
         self, context: ModelContext, on_text: Callable[[str], None], *, include_usage: bool,
+        on_usage: Callable[[object], None],
     ) -> dict[str, Any]:
         with self._open_response(self._build_request(context, stream=True, include_usage=include_usage)) as response:
             try:
-                return read_chat_stream(response, on_text)
+                return read_chat_stream(response, on_text, on_usage=on_usage)
             except ChatStreamError as exc:
-                raise ModelAdapterError(str(exc)) from None
+                raise ModelAdapterError(str(exc), reason=exc.reason) from None
 
     def _record_usage(self, response: object) -> None:
-        if self.on_usage is None:
-            return
         usage = response.get("usage") if isinstance(response, dict) else None
-        self.on_usage(_token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens"))
+        self.last_usage = (_token_count(usage, "prompt_tokens"), _token_count(usage, "completion_tokens"))
+        if self.on_usage is not None:
+            self.on_usage(*self.last_usage)
 
     def _build_request(
         self, context: ModelContext, *, stream: bool = False, include_usage: bool = False,
@@ -118,13 +130,14 @@ class OpenAICompatibleModel:
             with self._send(request) as response:
                 yield response
         except HTTPError as exc:
-            with exc:
-                detail = _response_excerpt(exc.read())
+            body = _read_error_body(exc)
+            detail = _response_excerpt(body)
             suffix = f"：{detail}" if detail else "。"
-            raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
+            raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}",
+                                    reason=_http_failure_reason(exc.code, body), http_status=exc.code) from exc
         except (OSError, HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
-            raise ModelAdapterError(f"无法连接模型服务：{reason}") from exc
+            raise ModelAdapterError(f"无法连接模型服务：{reason}", reason="transport_error") from exc
 
     def _send(self, request: Request) -> HTTPResponse:
         return urlopen(request, timeout=self.timeout)
@@ -216,7 +229,8 @@ class OpenAICompatibleModel:
             raise ModelAdapterError("模型响应缺少 choices[0]。")
         reason = choices[0].get("finish_reason")
         if reason == "length":
-            raise ModelAdapterError("模型达到生成上限，未完整回复；检查点不会保存半截答复。")
+            raise ModelAdapterError("模型达到生成上限，未完整回复；检查点不会保存半截答复。",
+                                    reason="output_limit")
         if reason not in (None, "stop", "tool_calls"):
             raise ModelAdapterError("模型未完整生成回复。")
         message = choices[0].get("message")
@@ -322,15 +336,45 @@ class DeepSeekModel(OpenAICompatibleModel):
             with self._opener.open(request, timeout=self.timeout) as response:
                 yield response
         except HTTPError as exc:
-            exc.close()
+            body = _read_error_body(exc)
             hints = {
                 401: "请检查 DEEPSEEK_API_KEY 是否有效。",
                 402: "请检查 DeepSeek 账户余额。",
                 429: "请求过于频繁，请稍后重试。",
             }
-            raise ModelAdapterError(f"DeepSeek API 返回 HTTP {exc.code}。{hints.get(exc.code, '')}") from None
+            reason = _http_failure_reason(exc.code, body)
+            hint = "请检查实际服务窗口与输入预算。" if reason == "context_limit" else hints.get(exc.code, "")
+            raise ModelAdapterError(f"DeepSeek API 返回 HTTP {exc.code}。{hint}",
+                                    reason=reason, http_status=exc.code) from None
         except (OSError, HTTPException):
-            raise ModelAdapterError("DeepSeek API 通信失败，请检查网络、代理或 TLS 配置。") from None
+            raise ModelAdapterError("DeepSeek API 通信失败，请检查网络、代理或 TLS 配置。",
+                                    reason="transport_error") from None
+
+
+def _read_error_body(error: HTTPError) -> bytes:
+    try:
+        with error:
+            return error.read(4096)
+    except (OSError, HTTPException):
+        return b""
+
+
+def _http_failure_reason(status: int, body: bytes) -> str:
+    if status in (400, 413, 422):
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return "http_error"
+        error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
+            return "context_limit"
+        message = error.get("message") if isinstance(error, dict) else error
+        if isinstance(message, str) and re.search(
+            r"maximum context length|context length exceeded|context window (?:is too short|exceeded)",
+            message, re.IGNORECASE,
+        ):
+            return "context_limit"
+    return "http_error"
 
 
 def _token_count(usage: object, key: str) -> int | None:
