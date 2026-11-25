@@ -59,10 +59,14 @@ class TokenBudget:
             "current_tool_results" if isinstance(message, ToolResultMessage) else "current_assistant"
             for message in context.current_turn
         )
-        parts = dict.fromkeys(("system", "tools", "current_input", "current_assistant", "current_tool_results",
-                               "summary", "history", "references"), 0)
+        parts = dict.fromkeys(("system", "project_rules", "tools", "current_input", "current_assistant",
+                               "current_tool_results", "summary", "history", "references"), 0)
         for group, message in zip(groups, messages, strict=True):
             parts[group] += _json_size(message) + 8
+        if context.project_rules is not None:
+            base = {**messages[0], "content": context.system_prompt}
+            parts["project_rules"] = parts["system"] - (_json_size(base) + 8)
+            parts["system"] -= parts["project_rules"]
         parts["tools"] = _json_size(payload.get("tools", [])) - 2
         parts["overhead"] = 128 + 7 + max(0, len(messages) - 1)  # Array framing and commas.
         return parts
@@ -127,7 +131,8 @@ class TokenBudget:
         if over_budget():
             raise TokenBudgetError(
                 f"必要输入估算 {final} tokens，超过输入预算 {self.input_limit}；"
-                f"系统指令 {parts['system']}、工具定义 {parts['tools']}、当前输入 {parts['current_input']}、"
+                f"系统指令 {parts['system']}、项目规则 {parts['project_rules']}、"
+                f"工具定义 {parts['tools']}、当前输入 {parts['current_input']}、"
                 f"当轮助手/工具调用 {parts['current_assistant']}、工具结果 {parts['current_tool_results']}、"
                 f"摘要 {parts['summary']}、固定余量和外层结构 {parts['overhead']}。"
                 "摘要不会被静默删除；请缩短当前输入、减少工具定义或使用与服务匹配的更大窗口。",

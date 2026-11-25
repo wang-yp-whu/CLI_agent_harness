@@ -53,6 +53,7 @@ class ModelContext:
     recent_turns: tuple[Turn, ...]
     current_turn: Turn
     retrieved_references: tuple[RetrievedReference, ...] = ()
+    project_rules: str | None = None
 
 
 class HistorySummarizer(Protocol):
@@ -118,6 +119,8 @@ def context_json_fields(value: object) -> dict[str, object]:
     values = {field.name: getattr(value, field.name) for field in fields(value)}
     if isinstance(value, ModelContext) and not value.retrieved_references:
         del values["retrieved_references"]
+    if isinstance(value, ModelContext) and value.project_rules is None:
+        del values["project_rules"]
     if isinstance(value, RetrievedReference) and value.kind == "session":
         del values["kind"]
     if isinstance(value, ToolResultMessage):

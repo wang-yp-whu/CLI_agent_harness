@@ -116,7 +116,7 @@ class SkillCatalog:
     ) -> str:
         if not active:
             return base
-        sections = [base, "\n\n以下是本轮启用的技能指令，请在不违反系统指令的前提下遵循："]
+        sections = [base, "\n\n以下是本轮启用的技能指令，请在不违反系统指令和项目规则的前提下遵循："]
         for skill in active:
             sections.append(f"\n\n<skill name=\"{skill.name}\">\n{skill.instructions}\n</skill>")
         return "".join(sections)
