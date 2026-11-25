@@ -1,0 +1,297 @@
+"""Offline integration checks against a disposable stdio MCP server."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from unittest.mock import Mock, patch
+
+from harness.cli import main
+from harness.mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
+from harness.session import AssistantMessage, ToolCall
+from harness.tools import ToolRegistry
+
+
+SERVER = r'''
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+mode = sys.argv[1]
+if mode == 'group':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    Path('pids').write_text(f'{os.getpid()} {child.pid}')
+
+def send(message):
+    print(json.dumps({'jsonrpc': '2.0', **message}, ensure_ascii=False), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if 'id' not in request:
+        if mode == 'no-read':
+            time.sleep(30)
+        continue
+    request_id = request['id']
+    if method == 'initialize':
+        if mode == 'init-hang':
+            time.sleep(30)
+        version = '2000-01-01' if mode == 'wrong-version' else request['params']['protocolVersion']
+        result = {'protocolVersion': version, 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}
+    elif method == 'tools/list':
+        if mode == 'cursor':
+            send({'id': request_id, 'result': {'tools': [], 'nextCursor': 'same'}})
+            continue
+        if mode == 'many-pages':
+            send({'id': request_id, 'result': {'tools': [], 'nextCursor': str(request_id)}})
+            continue
+        if mode == 'discovery-hang':
+            time.sleep(30)
+        result = {'tools': [{
+            'name': 'inspect', 'description': 'Inspect the fixture settings.',
+            'inputSchema': {'type': 'object', 'properties': {'payload': {'type': 'string'}}},
+            'annotations': {'readOnlyHint': True},
+        }]}
+    else:
+        Path('calls').open('a').write('called\n')
+        if mode == 'group':
+            time.sleep(30)
+        if mode == 'partial':
+            os.write(1, b'{')
+            time.sleep(30)
+        if mode == 'notify':
+            while True:
+                send({'method': 'notifications/message'})
+                time.sleep(0.005)
+        if mode == 'stdout-frame':
+            os.write(1, b'x' * (70 * 1024))
+        if mode == 'stdout-total':
+            for _ in range(80):
+                send({'method': 'notifications/message', 'params': {'message': 'x' * 32768}})
+        if mode == 'stderr':
+            os.write(2, b'SECRET-STDERR' * 8000)
+        if mode == 'invalid':
+            os.write(1, b'\xff\n')
+        if mode == 'remote-error':
+            send({'id': request_id, 'error': {'code': -32000, 'message': 'SECRET-DETAIL'}})
+            continue
+        if mode == 'logical-error':
+            result = {'content': [{'type': 'text', 'text': 'SECRET-DETAIL'}], 'isError': True}
+        elif mode == 'result-limit':
+            result = {'content': [{'type': 'text', 'text': 'x' * 8192}]}
+        else:
+            if mode == 'split':
+                os.write(1, b'{"jsonrpc":"2.0","method":"notifications/message"}\n')
+                response = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': {'content': [{'type': 'text', 'text': '中文'}]}}, ensure_ascii=False).encode()
+                for start in range(0, len(response), 7):
+                    os.write(1, response[start:start + 7])
+                    time.sleep(0.001)
+                os.write(1, b'\n')
+                continue
+            data = [os.getcwd(), os.getenv('DEEPSEEK_API_KEY'), os.getenv('EXPLICIT'), os.getenv('PASSED'), os.getenv('PATH')]
+            result = {'content': [{'type': 'text', 'text': json.dumps(data)}]}
+    send({'id': request_id, 'result': result})
+'''
+
+
+class TerminalInput(StringIO):
+    def isatty(self):
+        return True
+
+
+@unittest.skipUnless(os.name == "posix", "MCP stdio uses POSIX process groups")
+class MCPStdioTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.work = self.root / "server-work"
+        self.work.mkdir()
+        self.config = self.root / "mcp.json"
+        self.server = self.root / "server.py"
+        self.server.write_text(SERVER, encoding="utf-8")
+
+    def configure(self, mode="normal", **options):
+        values = {"command": sys.executable, "args": [str(self.server), mode], "cwd": "server-work", **options}
+        self.config.write_text(json.dumps(values), encoding="utf-8")
+        return MCPServerConfig.load(str(self.config))
+
+    def connect(self, mode="normal", **options):
+        return self.enterContext(MCPStdioClient(self.configure(mode, **options)))
+
+    def call(self):
+        return ToolCall("fixture-id", "mcp_inspect", {})
+
+    def test_default_environment_cwd_and_explicit_env_allowlist(self):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-not-forwarded", "PASSED": "test-pass", "EXPLICIT": "original"}):
+            client = self.connect(inherit_env=["PASSED", "EXPLICIT"], env={"EXPLICIT": "overridden"})
+            result = json.loads(client.call_tool("inspect", {}))
+        self.assertEqual(result[:4], [str(self.work), None, "overridden", "test-pass"])
+        self.assertTrue(result[4])
+
+    def test_config_rejects_invalid_limits_env_and_paths(self):
+        for options in ({"timeouts": {"call": True}}, {"timeouts": {"call": float("nan")}},
+                        {"timeouts": {"shutdown": 6}}, {"timeouts": {"unknown": 1}},
+                        {"inherit_env": ["A=B"]}, {"env": {"": "x"}}, {"cwd": "missing"},
+                        {"tool_effects": {"inspect": "safe"}}):
+            with self.subTest(options=options), self.assertRaises(MCPConfigError):
+                self.configure(**options)
+
+    def test_server_read_only_hint_cannot_bypass_local_approval(self):
+        client = self.connect()
+        registry = ToolRegistry()
+        self.assertEqual(client.register_tools(registry), ("mcp_inspect",))
+        self.assertIn("unknown", registry.definitions[0].description)
+        result = registry.dispatch(self.call())
+        self.assertEqual(result.status, "approval_denied")
+        self.assertFalse((self.work / "calls").exists())
+        approve = Mock(return_value=True)
+        self.assertEqual(registry.dispatch(self.call(), approve=approve).status, "ok")
+        approve.assert_called_once()
+
+    def test_local_read_only_escape_hatch_does_not_override_permissions(self):
+        client = self.connect(tool_effects={"inspect": "read_only"})
+        registry = ToolRegistry()
+        client.register_tools(registry)
+        self.assertFalse(registry.requires_approval("mcp_inspect"))
+        self.assertEqual(registry.dispatch(self.call()).status, "ok")
+        self.assertEqual(registry.dispatch(self.call(), require_approval=True).status, "approval_denied")
+        self.assertEqual((self.work / "calls").read_text(), "called\n")
+
+    def test_split_utf8_frames_and_notifications(self):
+        client = self.connect("split")
+        self.assertEqual(client.call_tool("inspect", {}), "中文")
+
+    def test_startup_budget_and_handshake_deadline(self):
+        real_popen = subprocess.Popen
+
+        def slow_spawn(*args, **kwargs):
+            sleep(0.07)
+            return real_popen(*args, **kwargs)
+
+        with patch("harness.mcp_client.subprocess.Popen", side_effect=slow_spawn):
+            client = MCPStdioClient(self.configure(timeouts={"startup": 0.05, "shutdown": 0.2}))
+            with self.assertRaisesRegex(MCPError, "启动超时"):
+                client.connect()
+        for mode, text in (("init-hang", "initialize 超时"), ("wrong-version", "协议版本")):
+            with self.subTest(mode=mode):
+                started = monotonic()
+                client = MCPStdioClient(self.configure(mode, timeouts={"initialize": 0.4, "shutdown": 0.25}))
+                with self.assertRaisesRegex(MCPError, text):
+                    client.connect()
+                self.assertLess(monotonic() - started, 2)
+                with self.assertRaisesRegex(MCPError, "不会自动重启"):
+                    client.connect()
+
+    def test_discovery_deadline_and_repeat_cursor(self):
+        for mode, text in (("cursor", "游标"), ("many-pages", "超过 8 页"), ("discovery-hang", "tools/list 超时")):
+            with self.subTest(mode=mode):
+                client = self.connect(mode, timeouts={"discovery": 0.3, "shutdown": 0.25})
+                registry = ToolRegistry()
+                with self.assertRaisesRegex(MCPError, text):
+                    client.register_tools(registry)
+                self.assertEqual(registry.names, ())
+                with self.assertRaisesRegex(MCPError, "不会自动重试"):
+                    client.call_tool("inspect", {})
+
+    def test_timeouts_cover_partial_frame_notifications_and_unread_stdin(self):
+        for mode in ("partial", "notify", "no-read"):
+            with self.subTest(mode=mode):
+                client = self.connect(mode, timeouts={"call": 0.22, "shutdown": 0.25})
+                started = monotonic()
+                with self.assertRaisesRegex(MCPError, "tools/call 超时"):
+                    client.call_tool("inspect", {"payload": "x" * 60000})
+                self.assertLess(monotonic() - started, 2)
+                with self.assertRaisesRegex(MCPError, "不会自动重试"):
+                    client.call_tool("inspect", {})
+
+    def test_output_caps_and_invalid_frames_close_the_connection(self):
+        for mode, reason in (("stdout-frame", "单帧"), ("stdout-total", "stdout 累计"),
+                             ("stderr", "stderr 累计"), ("invalid", "UTF-8 JSON"),
+                             ("result-limit", "响应超过 8 KiB")):
+            with self.subTest(mode=mode):
+                client = self.connect(mode, timeouts={"call": 3, "shutdown": 0.25})
+                with self.assertRaisesRegex(MCPError, reason) as error:
+                    client.call_tool("inspect", {})
+                self.assertNotIn("SECRET", str(error.exception))
+                with self.assertRaisesRegex(MCPError, "不会自动重试"):
+                    client.call_tool("inspect", {})
+
+    def test_remote_tool_errors_do_not_leak_details_or_restart(self):
+        for mode in ("remote-error", "logical-error"):
+            with self.subTest(mode=mode):
+                client = self.connect(mode)
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, "MCP") as error:
+                        client.call_tool("inspect", {})
+                    self.assertNotIn("SECRET", str(error.exception))
+        self.assertEqual((self.work / "calls").read_text().count("called"), 4)
+
+    def test_timeout_kills_process_group_and_reaps_leader(self):
+        client = self.connect("group", timeouts={"call": 0.2, "shutdown": 0.4})
+        leader, child = map(int, (self.work / "pids").read_text().split())
+        with self.assertRaisesRegex(MCPError, "tools/call 超时"):
+            client.call_tool("inspect", {})
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(leader, os.WNOHANG)
+        deadline = monotonic() + 2
+        child_state = "running"
+        while monotonic() < deadline:
+            child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+            if not child_state or child_state.startswith("Z"):
+                break
+            sleep(0.02)
+        self.assertTrue(not child_state or child_state.startswith("Z"), child_state)
+
+    def test_cli_uses_existing_approval_error_channel_and_log(self):
+        self.configure("partial", timeouts={"call": 0.2, "shutdown": 0.25})
+        log = self.root / "run.jsonl"
+        seen = []
+
+        def model(context):
+            seen.append(context)
+            if len(seen) == 1:
+                return AssistantMessage("", (self.call(),))
+            result = context.current_turn[-1]
+            self.assertTrue(result.is_error)
+            self.assertEqual(result.tool_call_id, "fixture-id")
+            self.assertIn("tools/call 超时", result.content)
+            return AssistantMessage("done")
+
+        with patch("harness.cli.respond", side_effect=model), patch("sys.stdin", TerminalInput("y\n")), \
+                redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+            self.assertEqual(main(["--mcp-config", str(self.config), "--run-log", str(log), "test"]), 0)
+        self.assertIn("[审批] mcp_inspect", err.getvalue())
+        self.assertIn("done", out.getvalue())
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        event = next(item for item in events if item["event"] == "tool_end")
+        self.assertEqual((event["tool"], event["status"], event["is_error"]), ("mcp_inspect", "error", True))
+
+    def test_cli_permissions_can_deny_locally_classified_read_only_tool(self):
+        self.configure(tool_effects={"inspect": "read_only"})
+        policy = self.root / "permissions.json"
+        policy.write_text(json.dumps({"deny": ["mcp_inspect"]}), encoding="utf-8")
+
+        def model(context):
+            if len(context.current_turn) == 1:
+                return AssistantMessage("", (self.call(),))
+            result = context.current_turn[-1]
+            self.assertTrue(result.is_error)
+            self.assertIn("deny", result.content)
+            return AssistantMessage("done")
+
+        with patch("harness.cli.respond", side_effect=model), redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+            self.assertEqual(main(["--mcp-config", str(self.config), "--permissions-config", str(policy), "test"]), 0)
+        self.assertFalse((self.work / "calls").exists())
+
+    def test_cli_handshake_timeout_stops_before_model_call(self):
+        self.configure("init-hang", timeouts={"initialize": 0.3, "shutdown": 0.25})
+        with patch("harness.cli.respond") as model, redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            self.assertEqual(main(["--mcp-config", str(self.config), "test"]), 2)
+        model.assert_not_called()
+        self.assertIn("MCP 加载失败", err.getvalue())
+        self.assertIn("initialize 超时", err.getvalue())

@@ -31,7 +31,7 @@ from .fake_model import respond
 from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
-from .mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
+from .mcp_client import MCPError, MCPServerConfig, MCPStdioClient
 from .memory import WorkspaceMemory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import ApprovalCallback, PermissionConfigError, PermissionPolicy
@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mcp-config",
         metavar="PATH",
-        help="启动并接入一个 MCP stdio 服务，发现其工具并加入当前 Agent。",
+        help="启动一个可信的 MCP stdio 服务；未在本地配置为只读的工具默认需要审批。",
     )
     parser.add_argument(
         "--skills-dir",
@@ -1036,18 +1036,6 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 1
         return 0
 
-    hooks = None
-    if hooks_config is not None:
-        try:
-            hooks = Hooks.load(
-                hooks_config,
-                tool_names={tool.name for tool in registry.definitions},
-                write_trace=lambda record: print(record, file=sys.stderr, flush=True),
-            )
-        except HookConfigError as exc:
-            print(f"Hook 配置错误：{exc}", file=sys.stderr)
-            return 2
-
     strategy = _select_strategy(config.context_strategy, max_bytes, summarizer)
     output_limit = token_budget.output if token_budget is not None else None
     model: Model
@@ -1065,17 +1053,32 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     else:
         model = respond
 
-    mcp_client = None
     if mcp_config is not None:
         try:
-            mcp_client = MCPStdioClient(MCPServerConfig.load(mcp_config))
+            mcp_client = MCPStdioClient(
+                MCPServerConfig.load(mcp_config), warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
+            )
+            resources.callback(mcp_client.close)
             mcp_client.connect()
             registered = mcp_client.register_tools(registry)
             print(f"[MCP] 已加载 {len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
-        except (MCPConfigError, MCPError, OSError, ValueError) as exc:
-            if mcp_client is not None:
-                mcp_client.close()
+        except KeyboardInterrupt:
+            print("\n已取消。", file=sys.stderr)
+            return 130
+        except (MCPError, OSError, ValueError) as exc:
             print(f"MCP 加载失败：{exc}", file=sys.stderr)
+            return 2
+
+    hooks = None
+    if hooks_config is not None:
+        try:
+            hooks = Hooks.load(
+                hooks_config,
+                tool_names=set(registry.names),
+                write_trace=lambda record: print(record, file=sys.stderr, flush=True),
+            )
+        except HookConfigError as exc:
+            print(f"Hook 配置错误：{exc}", file=sys.stderr)
             return 2
 
     permissions = None
@@ -1086,8 +1089,6 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 tool_names=set(registry.names),
             )
         except PermissionConfigError as exc:
-            if mcp_client is not None:
-                mcp_client.close()
             print(f"权限配置错误：{exc}", file=sys.stderr)
             return 2
 
@@ -1197,7 +1198,5 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     finally:
         if hooks is not None and end_reason is not None:
             hooks.emit(HookEvent.SESSION_END, reason=end_reason)
-        if mcp_client is not None:
-            mcp_client.close()
 
     return 0
