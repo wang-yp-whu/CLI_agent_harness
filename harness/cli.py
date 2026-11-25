@@ -45,7 +45,7 @@ from .skill_matching import (
     HybridSkillSelector, LexicalSkillSelector, SemanticSkillSelector, SkillSelector,
 )
 from .tools import ToolRegistry, build_default_tool_registry
-from .token_budget import BudgetedContext, TokenBudget, TokenBudgetError
+from .token_budget import ESTIMATOR, BudgetReport, BudgetedContext, TokenBudget, TokenBudgetError
 from .workspace import Workspace, WorkspaceError
 from .web_search import register_web_search_tool
 
@@ -374,7 +374,7 @@ def _compare_contexts(
         except ContextBudgetError as exc:
             row.update(error=str(exc), minimum_bytes=exc.required)
         except TokenBudgetError as exc:
-            row.update(error=str(exc))
+            row.update(error=str(exc), token_budget=exc.report)
         else:
             retained = len(context.recent_turns)
             omitted = context.history_summary.omitted_turns if context.history_summary else prior_turns - retained
@@ -483,7 +483,12 @@ def reply_to_user(
             flush=True,
         )
 
-    def observe_context(context: ModelContext, _round_number: int) -> None:
+    round_number = 0
+    budget_stats: BudgetReport | None = None
+
+    def observe_context(context: ModelContext, current_round: int) -> None:
+        nonlocal round_number
+        round_number = current_round
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=context_json_fields), file=sys.stderr)
 
@@ -494,16 +499,43 @@ def reply_to_user(
     log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
 
     if token_budget is not None:
-        def report_budget(stats: dict[str, int | bool]) -> None:
+        def report_budget(stats: BudgetReport) -> None:
+            nonlocal budget_stats
+            budget_stats = stats
             print(f"[预算] 输入估算 {stats['estimated_before']} → {stats['estimated_input']} / "
                   f"{stats['input_limit']} tokens · 生成预留 {stats['reserved_output']} · "
                   f"移除历史 {stats['dropped_turns']} 轮、摘要 {int(stats['dropped_summary'])}、"
                   f"参考 {stats['dropped_references']} 条 · 裁剪工具结果 {stats['clipped_results']} 条",
                   file=sys.stderr)
             if log_event is not None:
-                log_event("context_budget", stats)
+                log_event("context_budget", {**stats, "round": round_number + 1})
 
         strategy = BudgetedContext(strategy, token_budget, report_budget)
+
+    invoke_model = _stream_to_stdout(model) if stream else model
+
+    def measured_model(context: ModelContext) -> AssistantMessage:
+        outcome: RunFields = {}
+        try:
+            return invoke_model(context)
+        except ModelAdapterError as exc:
+            outcome.update(failure_reason=exc.reason, http_status=exc.http_status)
+            raise
+        finally:
+            if isinstance(model, OpenAICompatibleModel):
+                actual_input, actual_output = model.last_usage
+                outcome.update(actual_input=actual_input, actual_output=actual_output)
+                if budget_stats is not None:
+                    estimate = budget_stats["estimated_input"]
+                    assert type(estimate) is int
+                    outcome.update(
+                        estimated_input=estimate,
+                        estimate_minus_actual=estimate - actual_input if actual_input is not None else None,
+                    )
+                    if actual_input is not None and token_budget is not None and actual_input > token_budget.input_limit:
+                        print("[预算] 服务实报输入超过本地输入预算；请核对服务窗口与估算误差。", file=sys.stderr)
+            if log_event is not None and outcome:
+                log_event("model_request", {**outcome, "round": round_number})
 
     def observe_event(event: str, fields: RunFields) -> None:
         if log_event is not None:
@@ -517,7 +549,7 @@ def reply_to_user(
             print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
 
     result = AgentLoop(
-        model=_stream_to_stdout(model) if stream else model,
+        model=measured_model,
         tools=tools,
         strategy=strategy,
         max_rounds=max_rounds,
@@ -815,7 +847,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.show_config:
         shown = asdict(config)
         if token_budget is not None:
-            shown.update(context_window=token_budget.window, reserve_output_tokens=token_budget.output)
+            shown.update(context_window=token_budget.window, reserve_output_tokens=token_budget.output,
+                         input_limit=token_budget.input_limit, token_estimator=ESTIMATOR)
         if config.context_strategy == "budget":
             shown["context_budget"] = max_bytes
         if args.summary_model is not None:

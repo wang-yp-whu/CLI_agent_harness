@@ -6,12 +6,18 @@ from dataclasses import dataclass, replace
 
 from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext, clip_text
 from .model_adapter import OpenAICompatibleModel
-from .session import Message, ToolResultMessage
+from .session import Message, ToolResultMessage, UserMessage
 from .tools import ToolDefinition
 
 
+ESTIMATOR = "request_utf8_bytes_plus_margin_v1"
+type BudgetReport = dict[str, int | bool | str]
+
+
 class TokenBudgetError(ValueError):
-    pass
+    def __init__(self, message: str, report: BudgetReport | None = None) -> None:
+        super().__init__(message)
+        self.report = report
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,55 +35,90 @@ class TokenBudget:
 
     @staticmethod
     def estimate(context: ModelContext) -> int:
-        payload = OpenAICompatibleModel.build_payload(context, model="estimate")
-        encoded = json.dumps(
-            [payload["messages"], payload.get("tools", [])], ensure_ascii=False, separators=(",", ":"),
-        ).encode("utf-8")
-        # Deliberately charge one token per byte, plus a template margin; not a tokenizer.
-        return len(encoded) + 128 + 8 * len(payload["messages"])
+        return sum(TokenBudget.breakdown(context).values())
 
-    def fit(self, context: ModelContext) -> tuple[ModelContext, dict[str, int | bool]]:
-        initial = self.estimate(context)
+    @staticmethod
+    def breakdown(context: ModelContext) -> dict[str, int]:
+        """Attribute the same compact API message/tool bytes used by the estimator."""
+        payload = OpenAICompatibleModel.build_payload(context, model="estimate")
+        messages = payload["messages"]
+        groups = ["system"]
+        if context.history_summary is not None:
+            groups.append("summary")
+        if context.retrieved_references:
+            groups.append("references")
+        groups.extend("history" for turn in context.recent_turns for _ in turn)
+        groups.extend(
+            "current_input" if isinstance(message, UserMessage) else
+            "current_tool_results" if isinstance(message, ToolResultMessage) else "current_assistant"
+            for message in context.current_turn
+        )
+        parts = dict.fromkeys(("system", "tools", "current_input", "current_assistant", "current_tool_results",
+                               "summary", "history", "references"), 0)
+        for group, message in zip(groups, messages, strict=True):
+            parts[group] += _json_size(message) + 8
+        parts["tools"] = _json_size(payload.get("tools", [])) - 2
+        parts["overhead"] = 128 + 7 + max(0, len(messages) - 1)  # Array framing and commas.
+        return parts
+
+    def fit(self, context: ModelContext) -> tuple[ModelContext, BudgetReport]:
+        parts = self.breakdown(context)
+        initial = sum(parts.values())
         original = context
 
-        def fits() -> bool:
-            return self.estimate(context) <= self.input_limit
+        def over_budget() -> bool:
+            return sum(parts.values()) > self.input_limit
 
-        if context.history_summary is not None and not fits():
-            context = replace(context, history_summary=None)
-        while context.recent_turns and not fits():
-            context = replace(context, recent_turns=context.recent_turns[1:])
-        while context.retrieved_references and not fits():
-            context = replace(context, retrieved_references=context.retrieved_references[:-1])
-        for limit in (1000, 500, 200, 80, 24):
-            if fits():
+        def apply(candidate: ModelContext) -> None:
+            nonlocal context, parts
+            context = candidate
+            parts = self.breakdown(context)
+
+        if context.history_summary is not None and over_budget():
+            apply(replace(context, history_summary=None))
+        while context.retrieved_references and over_budget():
+            apply(replace(context, retrieved_references=context.retrieved_references[:-1]))
+        while context.recent_turns and over_budget():
+            apply(replace(context, recent_turns=context.recent_turns[1:]))
+        for limit in (1000, 500, 200, 80, 24) if parts["current_tool_results"] else ():
+            if not over_budget():
                 break
-            context = replace(context, current_turn=tuple(
+            apply(replace(context, current_turn=tuple(
                 replace(message, content=clip_text(message.content, limit))
                 if isinstance(message, ToolResultMessage) else message
                 for message in original.current_turn
-            ))
-        final = self.estimate(context)
-        if final > self.input_limit:
-            raise TokenBudgetError(
-                f"必要输入估算 {final} tokens，超过输入预算 {self.input_limit}；"
-                "请缩短当前输入、减少工具定义或增大窗口。"
-            )
-        return context, {
+            )))
+        final = sum(parts.values())
+        report: BudgetReport = {
+            "estimator": ESTIMATOR, "status": "rejected" if over_budget() else "fit",
             "estimated_before": initial, "estimated_input": final, "input_limit": self.input_limit,
-            "reserved_output": self.output,
+            "context_window": self.window, "reserved_output": self.output,
             "dropped_turns": len(original.recent_turns) - len(context.recent_turns),
             "dropped_summary": original.history_summary != context.history_summary,
             "dropped_references": len(original.retrieved_references) - len(context.retrieved_references),
             "clipped_results": sum(a != b for a, b in zip(original.current_turn, context.current_turn)),
+            **{f"estimate_{group}": value for group, value in parts.items()},
         }
+        if over_budget():
+            raise TokenBudgetError(
+                f"必要输入估算 {final} tokens，超过输入预算 {self.input_limit}；"
+                f"系统指令 {parts['system']}、工具定义 {parts['tools']}、当前输入 {parts['current_input']}、"
+                f"当轮助手/工具调用 {parts['current_assistant']}、工具结果 {parts['current_tool_results']}、"
+                f"固定余量和外层结构 {parts['overhead']}。请缩短输入、减少工具或使用与服务匹配的更大窗口。",
+                report,
+            )
+        return context, report
+
+
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetedContext:
     strategy: ContextStrategy
     budget: TokenBudget
-    report: Callable[[dict[str, int | bool]], None]
+    report: Callable[[BudgetReport], None]
 
     @property
     def name(self) -> str:
@@ -87,6 +128,12 @@ class BudgetedContext:
         self, messages: tuple[Message, ...], *, system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         tools: tuple[ToolDefinition, ...] = (),
     ) -> ModelContext:
-        context, report = self.budget.fit(self.strategy.assemble(messages, system_prompt=system_prompt, tools=tools))
+        context = self.strategy.assemble(messages, system_prompt=system_prompt, tools=tools)
+        try:
+            fitted, report = self.budget.fit(context)
+        except TokenBudgetError as exc:
+            if exc.report is not None:
+                self.report(exc.report)
+            raise
         self.report(report)
-        return context
+        return fitted
