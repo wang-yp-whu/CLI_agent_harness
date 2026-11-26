@@ -53,7 +53,8 @@ class PermissionPolicy:
     approval_tools: frozenset[str] = frozenset()
 
     @classmethod
-    def load(cls, path: str, *, tool_names: set[str]) -> "PermissionPolicy":
+    def load(cls, path: str, *, tool_names: set[str],
+             accepts_tool_name: Callable[[str], bool] | None = None) -> "PermissionPolicy":
         try:
             config = json.loads(
                 Path(path).expanduser().read_text(encoding="utf-8"),
@@ -62,7 +63,8 @@ class PermissionPolicy:
         except (OSError, UnicodeError, RuntimeError, json.JSONDecodeError) as exc:
             raise PermissionConfigError(f"无法读取权限配置（{exc}）。") from exc
         policy = cls.from_config(config)
-        if unknown := policy.configured_tools - tool_names:
+        if unknown := {name for name in policy.configured_tools - tool_names
+                       if accepts_tool_name is None or not accepts_tool_name(name)}:
             raise PermissionConfigError(f"未知工具权限项：{sorted(unknown)!r}。")
         return policy
 

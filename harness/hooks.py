@@ -43,6 +43,7 @@ class Hooks:
     @classmethod
     def load(
         cls, path: str, *, tool_names: set[str], write_trace: Callable[[str], None],
+        accepts_tool_name: Callable[[str], bool] | None = None,
     ) -> "Hooks":
         try:
             config = json.loads(
@@ -58,7 +59,8 @@ class Hooks:
         if unknown_events := trace - set(HookEvent):
             raise HookConfigError(f"未知 Hook 事件：{sorted(unknown_events)!r}。")
         block_tools = _read_names(config, "block_tools")
-        if unknown_tools := block_tools - tool_names:
+        if unknown_tools := {name for name in block_tools - tool_names
+                             if accepts_tool_name is None or not accepts_tool_name(name)}:
             raise HookConfigError(f"未知 Hook 拦截工具：{sorted(unknown_tools)!r}。")
         return cls(trace, block_tools, write_trace)
 

@@ -26,6 +26,11 @@ from pathlib import Path
 
 mode = sys.argv[1]
 changed = False
+first_boot = not Path('booted').exists()
+if mode.startswith('restart-'):
+    Path('booted').touch()
+    with Path('boots').open('a') as trace:
+        print(os.getpid(), file=trace)
 if mode == 'group':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
@@ -46,8 +51,10 @@ for line in sys.stdin:
         if mode == 'init-hang':
             time.sleep(30)
         version = '2000-01-01' if mode == 'wrong-version' else request['params']['protocolVersion']
+        if mode == 'restart-startup' and first_boot:
+            version = '2000-01-01'
         caps = {'tools': {}}
-        if mode.startswith('dynamic-'):
+        if mode.startswith('dynamic-') or mode == 'restart-call':
             caps['tools']['listChanged'] = mode != 'dynamic-undeclared'
         if mode.startswith('resources-'):
             caps.update(resources={'listChanged': False}, prompts={'listChanged': False})
@@ -73,6 +80,11 @@ for line in sys.stdin:
         if mode == 'invalid-schema':
             result['tools'].append({'name': 'invalid', 'description': 'invalid',
                                     'inputSchema': {'type': 'unsupported'}})
+        if mode in ('restart-call', 'restart-startup') and not first_boot:
+            result['tools'][0]['name'] = 'recovered'
+            result['tools'][0]['description'] = 'Read the recovery marker.'
+            if mode == 'restart-startup':
+                result['tools'].append({**result['tools'][0], 'name': 'blocked'})
         if mode == 'resources-collision':
             result['tools'][0]['name'] = 'resource_read'
         if mode.startswith('dynamic-'):
@@ -121,6 +133,11 @@ for line in sys.stdin:
         continue
     else:
         Path('calls').open('a').write('called\n')
+        if mode == 'restart-call':
+            if first_boot:
+                sys.exit(0)  # The call has already been recorded; never replay it.
+            send({'id': request_id, 'result': {'content': [{'type': 'text', 'text': 'RECOVERED-MCP'}]}})
+            continue
         if mode == 'group':
             time.sleep(30)
         if mode == 'partial':
@@ -345,7 +362,7 @@ class MCPStdioTests(unittest.TestCase):
         service = [item for item in events if item["event"] == "mcp_status"]
         self.assertEqual([item["status"] for item in service], ["connecting", "ready", "disconnected"])
         self.assertEqual((service[-1]["service"], service[-1]["stage"]), ("default", "tools/call"))
-        self.assertEqual(service[-1]["tool_count"], 1)
+        self.assertEqual(service[-1]["tool_count"], 0)
         event = next(item for item in events if item["event"] == "tool_end")
         self.assertEqual((event["tool"], event["status"], event["is_error"]), ("mcp_inspect", "error", True))
 
@@ -386,6 +403,99 @@ class MCPStdioTests(unittest.TestCase):
     def server_entry(self, name, mode="normal", **options):
         return {"name": name, "command": sys.executable, "args": [str(self.server), mode],
                 "cwd": "server-work", **options}
+
+    def test_restart_does_not_replay_or_restore_stale_catalog(self):
+        cfg = self.configure("restart-call", tool_effects={"inspect": "write"},
+                             permissions={"allow": ["inspect", "recovered"]})
+        registry = build_default_tool_registry()
+        manager = MCPServerManager((cfg,))
+        self.addCleanup(manager.close)
+        manager.connect_and_register(registry)
+        with self.assertRaisesRegex(ValueError, "仅可恢复"):
+            manager.restart("default")
+        result = registry.dispatch(self.call(), approve=lambda *_: True)
+        self.assertTrue(result.result.is_error)
+        self.assertEqual(result.result.receipt.effect, "external")
+        self.assertNotIn("mcp_inspect", registry.names)
+        self.assertIn("add", registry.names)
+        self.assertEqual((self.work / "boots").read_text().count("\n"), 1)
+        status = manager.restart("default")
+        self.assertEqual((status.status, status.restart_count, status.tool_count), ("ready", 1, 1))
+        self.assertEqual((self.work / "calls").read_text(), "called\n")
+        self.assertNotIn("mcp_inspect", registry.names)
+        recovered = ToolCall("fresh", "mcp_recovered", {})
+        self.assertTrue(registry.execute(recovered).is_error)
+        self.assertIn("RECOVERED-MCP", registry.execute(recovered, approve=lambda *_: True).content)
+        self.assertEqual((self.work / "calls").read_text(), "called\ncalled\n")
+        manager.close()
+        for pid in map(int, (self.work / "boots").read_text().splitlines()):
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def test_chat_recovers_all_failed_startup_and_preserves_future_policy(self):
+        self.configure("restart-startup")
+        policy = self.root / "policy.json"
+        policy.write_text('{"require_approval":["mcp_recovered"]}')
+        hooks = self.root / "hooks.json"
+        hooks.write_text('{"block_tools":["mcp_blocked"]}')
+        log = self.root / "restart.jsonl"
+        def model(context):
+            if len(context.current_turn) == 1:
+                self.assertTrue({"mcp_recovered", "mcp_blocked"} <= {t.name for t in context.tools})
+                return AssistantMessage(tool_calls=(ToolCall("no", "mcp_blocked", {}),
+                                                     ToolCall("yes", "mcp_recovered", {})))
+            self.assertTrue(context.current_turn[-2].is_error)
+            self.assertFalse(context.current_turn[-1].is_error)
+            return AssistantMessage("done")
+        commands = "/mcp restart\n/mcp restart missing\n/mcp\n/mcp restart default\n/mcp check default\nrun\ny\n/exit\n"
+        with (patch("harness.cli.respond", side_effect=model) as respond,
+              patch("sys.stdin", TerminalInput(commands)), redirect_stdout(StringIO()) as out,
+              redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(["--chat", "--mcp-config", str(self.config), "--run-log", str(log),
+                                   "--permissions-config", str(policy), "--hooks-config", str(hooks)]), 0)
+        self.assertEqual(respond.call_count, 2)
+        self.assertIn("default [error]", out.getvalue())
+        self.assertIn("restarts=1 health=ok", out.getvalue())
+        self.assertIn("未知 MCP 服务", err.getvalue())
+        self.assertIn("用法：", err.getvalue())
+        self.assertEqual((self.work / "calls").read_text(), "called\n")
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        stages = [event["status"] for event in events if event["event"] == "mcp_status"]
+        self.assertEqual(stages, ["connecting", "error", "restarting", "ready", "ready"])
+        approval = next(event for event in events if event["event"] == "tool_approval")
+        self.assertEqual(approval["decision_source"], "permission_policy")
+
+    def test_failed_restart_is_one_attempt_and_unconfirmed_cleanup_blocks_retry(self):
+        cfg = self.configure("wrong-version")
+        registry = build_default_tool_registry()
+        manager = MCPServerManager((cfg,))
+        self.addCleanup(manager.close)
+        manager.connect_and_register(registry, allow_unavailable=True)
+        self.assertEqual(manager.restart("default").restart_count, 1)
+        self.assertEqual(manager.statuses()[0].status, "error")
+        self.assertNotIn("mcp_inspect", registry.names)
+        # Simulate inability to confirm that the previous generation stopped.
+        with (patch("harness.mcp_client.os.killpg", side_effect=PermissionError),
+              patch("harness.mcp_client._darwin_group_exited", return_value=False)):
+            self.assertTrue(manager.restart("default").restart_blocked)
+        with self.assertRaisesRegex(ValueError, "无法确认"):
+            manager.restart("default")
+        self.assertEqual(manager.statuses()[0].restart_count, 2)
+
+    def test_interrupted_restart_leaves_catalog_unpublished_and_can_retry(self):
+        cfg = self.configure("restart-startup")
+        manager = MCPServerManager((cfg,))
+        self.addCleanup(manager.close)
+        registry = build_default_tool_registry()
+        manager.connect_and_register(registry, allow_unavailable=True)
+        # Interrupt after opening a real process but before discovering tools.
+        with patch.object(MCPStdioClient, "register_tools", side_effect=KeyboardInterrupt):
+            status = manager.restart("default")
+        self.assertEqual((status.status, status.stage, status.restart_count), ("cancelled", "register_tools", 1))
+        self.assertFalse(status.restart_blocked)
+        self.assertNotIn("mcp_recovered", registry.names)
+        self.assertEqual(manager.restart("default").status, "ready")
+        self.assertIn("mcp_recovered", registry.names)
 
     def test_refresh_between_model_rounds_preserves_approval_and_skips_stale_batch_call(self):
         self.configure("dynamic-normal", tool_effects={"inspect": "read_only"})
@@ -494,11 +604,13 @@ class MCPStdioTests(unittest.TestCase):
 
         def model(context):
             names = {tool.name for tool in context.tools}
-            self.assertTrue({"alpha_inspect", "custom_inspect"} <= names)
+            self.assertIn("custom_inspect", names)
             self.assertNotIn("broken_inspect", names)
             if len(context.current_turn) == 1:
+                self.assertIn("alpha_inspect", names)
                 return AssistantMessage(tool_calls=(ToolCall("alpha-id", "alpha_inspect", {}),
                                                      ToolCall("beta-id", "custom_inspect", {})))
+            self.assertNotIn("alpha_inspect", names)
             alpha, beta = context.current_turn[-2:]
             self.assertTrue(alpha.is_error)
             self.assertIn("tools/call 超时", alpha.content)
