@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 from harness.cli import main
 from harness.mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPServerManager, MCPStdioClient
 from harness.session import AssistantMessage, ToolCall
+from harness.permissions import PermissionPolicy
 from harness.tools import ToolRegistry
 
 
@@ -43,8 +45,15 @@ for line in sys.stdin:
         if mode == 'init-hang':
             time.sleep(30)
         version = '2000-01-01' if mode == 'wrong-version' else request['params']['protocolVersion']
-        result = {'protocolVersion': version, 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}
+        caps = {'tools': {}}
+        if mode.startswith('resources-'):
+            caps.update(resources={'listChanged': False}, prompts={'listChanged': False})
+        if mode in ('resources-strict', 'resources-bad-role', 'resources-nontext'):
+            del caps['tools']
+        result = {'protocolVersion': version, 'capabilities': caps, 'serverInfo': {'name': 'fixture', 'version': '1'}}
     elif method == 'tools/list':
+        if mode in ('resources-strict', 'resources-bad-role', 'resources-nontext'):
+            raise RuntimeError('tools/list requires the tools capability')
         if mode == 'cursor':
             send({'id': request_id, 'result': {'tools': [], 'nextCursor': 'same'}})
             continue
@@ -59,7 +68,31 @@ for line in sys.stdin:
             'annotations': {'readOnlyHint': True},
         }]}
         if mode == 'invalid-schema':
-            result['tools'].append({'name': 'invalid', 'inputSchema': {'type': 'unsupported'}})
+            result['tools'].append({'name': 'invalid', 'description': 'invalid',
+                                    'inputSchema': {'type': 'unsupported'}})
+        if mode == 'resources-collision':
+            result['tools'][0]['name'] = 'resource_read'
+    elif method == 'resources/list':
+        result = {'resources': [{'uri': 'lab://experiment/marker', 'name': 'Experiment marker',
+                                 'description': 'Exact marker recorded for the experiment.'}]}
+    elif method == 'resources/read':
+        text = 'x' * 9000 if mode == 'resources-large' else 'RESOURCE-MARKER-7K2P'
+        result = {'contents': [{'uri': request['params']['uri'], 'mimeType': 'text/plain', 'text': text}]}
+        if mode == 'resources-nontext':
+            result['contents'][0] = {'uri': request['params']['uri'], 'blob': 'dGV4dA=='}
+    elif method == 'prompts/list':
+        result = {'prompts': [{'name': 'report_marker', 'description': 'Create a concise report from the marker.',
+                               'arguments': [{'name': 'audience', 'required': True}]}]}
+    elif method == 'prompts/get':
+        assert request['params']['arguments']['audience'] == 'researcher'
+        result = {'description': 'Marker reporting prompt.', 'messages': [
+            {'role': 'user', 'content': {'type': 'text', 'text': 'PROMPT-MARKER-4M9Q'}}]}
+        if mode == 'resources-bad-role':
+            result['messages'][0]['role'] = []
+        if mode == 'resources-nontext':
+            result['messages'][0]['content'] = {'type': 'image', 'data': 'dGV4dA==', 'mimeType': 'image/png'}
+    elif method == 'notifications/initialized':
+        continue
     else:
         Path('calls').open('a').write('called\n')
         if mode == 'group':
@@ -382,3 +415,121 @@ class MCPStdioTests(unittest.TestCase):
             with self.subTest(entries=entries), self.assertRaises(MCPConfigError):
                 self.write_config(entries)
                 MCPServerManager.load(str(self.config))
+
+
+class MCPResourcePromptTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.work = self.root / "server-work"
+        self.work.mkdir()
+        self.config_path = self.root / "mcp.json"
+        self.server = self.root / "server.py"
+        self.server.write_text(SERVER, encoding="utf-8")
+        self.config_path.write_text(json.dumps({
+            "command": sys.executable, "args": [str(self.server), "resources-prompts"], "cwd": "server-work",
+        }), encoding="utf-8")
+
+    def test_resources_and_prompts_register_as_bounded_read_tools(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        with MCPStdioClient(config) as client:
+            registry = ToolRegistry()
+            names = client.register_tools(registry)
+            self.assertEqual(names, ("mcp_inspect", "mcp_resources_list", "mcp_resource_read",
+                                    "mcp_prompts_list", "mcp_prompt_get"))
+            self.assertTrue(registry.requires_approval("mcp_inspect"))
+            self.assertFalse(any(registry.requires_approval(name) for name in names[1:]))
+            resources = registry.execute(ToolCall("resources", "mcp_resources_list", {}))
+            self.assertFalse(resources.is_error, resources.content)
+            resource_data = json.loads(resources.content)
+            uri = resource_data["resources"][0]["uri"]
+            content = registry.execute(ToolCall("read", "mcp_resource_read", {"uri": uri}))
+            self.assertIn("RESOURCE-MARKER-7K2P", content.content)
+            prompts = registry.execute(ToolCall("prompts", "mcp_prompts_list", {}))
+            self.assertIn("report_marker", prompts.content)
+            prompt = registry.execute(ToolCall("get", "mcp_prompt_get", {
+                "name": "report_marker", "arguments": {"audience": "researcher"},
+            }))
+            self.assertIn("PROMPT-MARKER-4M9Q", prompt.content)
+
+    def test_old_capabilities_do_not_publish_optional_tools(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, args=(str(self.server), "normal"))
+        with MCPStdioClient(config) as client:
+            registry = ToolRegistry()
+            self.assertEqual(client.register_tools(registry), ("mcp_inspect",))
+
+    def test_resources_prompts_only_server_does_not_receive_tools_list(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, args=(str(self.server), "resources-strict"), prefix="research_")
+        with MCPStdioClient(config) as client:
+            registry = ToolRegistry()
+            self.assertEqual(client.register_tools(registry), ("research_resources_list", "research_resource_read",
+                                                              "research_prompts_list", "research_prompt_get"))
+            result = registry.execute(ToolCall("list", "research_resources_list", {}))
+            self.assertFalse(result.is_error, result.content)
+
+    def test_native_name_cannot_collide_with_capability_helper(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, args=(str(self.server), "resources-collision"))
+        with MCPStdioClient(config) as client:
+            registry = ToolRegistry()
+            with self.assertRaisesRegex(MCPConfigError, "冲突"):
+                client.register_tools(registry)
+            self.assertEqual(registry.names, ())
+
+    def test_prompt_argument_values_are_checked_before_request(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        with MCPStdioClient(config) as client:
+            with self.assertRaisesRegex(ValueError, "字符串值"):
+                client.get_prompt("report_marker", {"audience": 7})
+            self.assertIn("report_marker", str(client.list_prompts()))
+
+    def test_unhashable_prompt_role_is_a_protocol_error(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, args=(str(self.server), "resources-bad-role"))
+        with MCPStdioClient(config) as client:
+            with self.assertRaisesRegex(MCPError, "无效消息角色"):
+                client.get_prompt("report_marker", {"audience": "researcher"})
+
+    def test_nontext_content_is_rejected_without_disconnect(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, args=(str(self.server), "resources-nontext"))
+        with MCPStdioClient(config) as client:
+            with self.assertRaisesRegex(MCPError, "仅支持文本"):
+                client.read_resource("lab://binary")
+            with self.assertRaisesRegex(MCPError, "仅支持文本"):
+                client.get_prompt("report_marker", {"audience": "researcher"})
+            self.assertIn("report_marker", str(client.list_prompts()))
+
+    def test_resources_read_rejects_bad_uri_without_request(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        with MCPStdioClient(config) as client:
+            with self.assertRaisesRegex(ValueError, "URI"):
+                client.read_resource("")
+
+    def test_service_allow_and_approval_policies_apply_to_mcp_helpers(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        config = replace(config, permissions=PermissionPolicy.from_config({
+            "allow": ["resource_read"], "require_approval": ["resource_read"],
+        }))
+        with MCPStdioClient(config) as client:
+            registry = ToolRegistry()
+            client.register_tools(registry)
+            self.assertEqual(registry.names, ("mcp_resource_read",))
+            self.assertTrue(registry.requires_approval("mcp_resource_read"))
+
+    def test_oversized_resource_response_updates_only_its_service_status(self):
+        config = MCPServerConfig.load(str(self.config_path))
+        manager = MCPServerManager((replace(config, args=(str(self.server), "resources-large")),
+                                    replace(config, name="other", prefix="other_")))
+        self.addCleanup(manager.close)
+        registry = ToolRegistry()
+        manager.connect_and_register(registry)
+        result = registry.execute(ToolCall("read", "mcp_resource_read", {"uri": "lab://large"}))
+        self.assertTrue(result.is_error)
+        self.assertIn("超过 8 KiB", result.content)
+        failed, other = manager.statuses()
+        self.assertEqual((failed.status, failed.stage), ("disconnected", "resources/read"))
+        self.assertEqual(other.status, "ready")
+        result = registry.execute(ToolCall("list", "other_resources_list", {}))
+        self.assertFalse(result.is_error, result.content)
