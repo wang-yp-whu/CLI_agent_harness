@@ -1304,16 +1304,19 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                         status=status.status, tool_count=status.tool_count,
                         capabilities=list(status.capabilities), stage=status.stage,
                         error_type=status.error_type, restart_count=status.restart_count,
-                        health=status.health, latency_ms=status.latency_ms,
+                        health=status.health, latency_ms=status.latency_ms, restart_blocked=status.restart_blocked,
                     )
 
             mcp_manager = MCPServerManager.load(
                 mcp_config, warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
             )
             resources.callback(mcp_manager.close)
-            registered = mcp_manager.connect_and_register(registry, on_status=on_mcp_status)
+            registered = mcp_manager.connect_and_register(registry, on_status=on_mcp_status,
+                                                          allow_unavailable=args.chat)
             ready_count = sum(item.status == "ready" for item in mcp_manager.statuses())
             print(f"[MCP] 已加载 {ready_count} 个服务、{len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
+            if ready_count == 0:
+                print("[MCP] 所有服务均未就绪；用 /mcp 查看，再用 /mcp restart 服务名 恢复。", file=sys.stderr)
         except KeyboardInterrupt:
             print("\n已取消。", file=sys.stderr)
             return 130
@@ -1324,12 +1327,14 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             print(f"MCP 加载失败：{exc}", file=sys.stderr)
             return 2
 
+    accepts_mcp_name = mcp_manager.accepts_tool_name if mcp_manager is not None else None
     hooks = None
     if hooks_config is not None:
         try:
             hooks = Hooks.load(
                 hooks_config,
                 tool_names=set(registry.names),
+                accepts_tool_name=accepts_mcp_name,
                 write_trace=lambda record: print(record, file=sys.stderr, flush=True),
             )
         except HookConfigError as exc:
@@ -1342,6 +1347,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             permissions = PermissionPolicy.load(
                 permissions_config,
                 tool_names=set(registry.names),
+                accepts_tool_name=accepts_mcp_name,
             )
         except PermissionConfigError as exc:
             print(f"权限配置错误：{exc}", file=sys.stderr)
@@ -1384,6 +1390,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
                     mcp_statuses=mcp_manager.statuses if mcp_manager is not None else None,
                     mcp_check=mcp_manager.check_health if mcp_manager is not None else None,
+                    mcp_restart=mcp_manager.restart if mcp_manager is not None else None,
                 ),
             )
             end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
