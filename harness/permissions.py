@@ -23,6 +23,7 @@ class PermissionAction(StrEnum):
 class PermissionCheck:
     action: PermissionAction
     reason: str | None = None
+    reason_code: str | None = None
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -77,11 +78,11 @@ class PermissionPolicy:
 
     def check(self, call: ToolCall) -> PermissionCheck:
         if call.name in self.deny_tools:
-            return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具在 deny 列表中。")
+            return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具在 deny 列表中。", "deny_list")
         if self.allow_tools is not None and call.name not in self.allow_tools:
-            return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具不在 allow 列表中。")
+            return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具不在 allow 列表中。", "outside_allow_list")
         if call.name in self.approval_tools:
-            return PermissionCheck(PermissionAction.APPROVE, "工具需要用户审批。")
+            return PermissionCheck(PermissionAction.APPROVE, "工具需要用户审批。", "approval_list")
         return PermissionCheck(PermissionAction.ALLOW)
 
 

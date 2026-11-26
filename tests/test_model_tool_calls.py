@@ -199,10 +199,50 @@ class ModelToolCallsTests(unittest.TestCase):
         self.assertEqual(code, 1, stderr)
         self.assertIn("--resume", stderr)
         self.assertEqual(len([row for row in rows if row["event"] == "tool_end"]), 1)
+        initial = next(row for row in rows if row["event"] == "run_start")
         code, _, stderr, rows, payloads = self.cli([completion(reason="stop", content="5")], "--resume")
         self.assertEqual(code, 0, stderr)
         self.assertFalse(any(row["event"] == "tool_start" for row in rows))
         self.assertEqual(payloads[0]["messages"][-1]["content"], "5")
+        resumed = next(row for row in rows if row["event"] == "run_start")
+        recovery = next(row for row in rows if row["event"] == "recovery")
+        self.assertEqual((initial["session_id"], initial["turn_id"]), (resumed["session_id"], resumed["turn_id"]))
+        self.assertNotEqual(initial["run_id"], resumed["run_id"])
+        self.assertEqual((recovery["action"], recovery["completed_tools"]), ("continue_from_checkpoint", 1))
+
+    def test_replay_is_read_only_and_records_no_request_or_response_text(self):
+        secret = "private-env-key"
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": secret}):
+            code, _, stderr, rows, _ = self.cli([
+                completion(tool_call("text_stats", {"text": "private-tool-argument"}, call_id=secret)),
+                completion(reason="stop", content="private-model-response"),
+            ], "--model", f"test-{secret}", "private-prompt")
+        self.assertEqual(code, 0, stderr)
+        log = self.root / "run-1.jsonl"
+        log_before, session_before = log.read_bytes(), self.session.read_bytes()
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        for value in (secret, "private-tool-argument", "private-model-response", "private-prompt"):
+            self.assertNotIn(value.encode(), log_before)
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr, \
+                patch("harness.cli.load_session", side_effect=AssertionError("session read")), \
+                patch("harness.cli.AgentLoop", side_effect=AssertionError("agent run")), \
+                patch("harness.cli.OpenAICompatibleModel", side_effect=AssertionError("model initialized")):
+            self.assertEqual(main(["--replay", str(log)]), 0, stderr.getvalue())
+        self.assertEqual([json.loads(line) for line in stdout.getvalue().splitlines()], rows)
+        self.assertEqual((log.read_bytes(), self.session.read_bytes()), (log_before, session_before))
+        for event in ("context", "model_start", "model_request", "model_end"):
+            selected = next(row for row in rows if row["event"] == event)
+            self.assertEqual(selected["request_id"], f"{selected['run_id']}:1")
+
+    def test_replay_warns_for_partial_tail_and_rejects_corrupt_complete_record(self):
+        log = self.root / "old-run.jsonl"
+        legacy_start = json.dumps({"event": "run_start", "run_id": "old"})
+        for suffix, expected_code, expected_message in (("{", 0, "缺少结束记录"), ("{\n", 2, "格式无效")):
+            with self.subTest(suffix=suffix), redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                log.write_text(legacy_start + "\n" + suffix)
+                self.assertEqual(main(["--replay", str(log)]), expected_code)
+                self.assertEqual(stdout.getvalue().strip(), legacy_start)
+                self.assertIn(expected_message, stderr.getvalue())
 
     def test_deepseek_uses_shared_http_classification_and_keeps_auth_hint(self):
         key = "fake-offline-token"
