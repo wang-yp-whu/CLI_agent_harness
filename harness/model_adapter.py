@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.client import HTTPException, HTTPResponse
+from time import sleep
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .chat_stream import ChatStreamError, read_chat_stream
+from .chat_stream import ChatStreamError, decode_model_json, read_chat_stream
 from .config import DEEPSEEK_BASE_URL, validate_base_url
 from .context import HistorySummary, ModelContext, context_json_fields
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
@@ -50,23 +52,29 @@ class OpenAICompatibleModel:
         self.on_usage = on_usage
         self.max_output_tokens = max_output_tokens
         self.last_usage: tuple[int | None, int | None] = (None, None)
+        self.last_response_bytes = 0
+        self.last_attempts = 0
         self._stream_usage_supported = True
+        self._opener = build_opener(_NoRedirect())
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
+        self._reset_request_stats()
         response_data = None
         try:
             with self._open_response(self._build_request(context)) as response:
                 body = response.read()
+                self.last_response_bytes += len(body)
             try:
-                response_data = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from exc
+                response_data = decode_model_json(body)
+            except (ValueError, RecursionError):
+                raise ModelAdapterError("模型服务返回的内容不是有效 UTF-8 JSON。") from None
             return self.parse_response(response_data)
         finally:
             self._record_usage(response_data)
 
     def stream(self, context: ModelContext, on_text: Callable[[str], None]) -> AssistantMessage:
         """Emit text deltas while building one assistant message for the loop."""
+        self._reset_request_stats()
         usage_response = None
 
         def capture_usage(usage: object) -> None:
@@ -79,11 +87,11 @@ class OpenAICompatibleModel:
                 message = self._read_stream(context, on_text, include_usage=include_usage, on_usage=capture_usage)
             except ModelAdapterError as exc:
                 # Retry only when the server rejected the optional field before streaming.
-                cause = exc.__cause__
-                if not (include_usage and isinstance(cause, HTTPError) and cause.code in (400, 422)
-                        and re.search(r"stream_options|include_usage", str(exc), re.IGNORECASE)):
+                if not (include_usage and exc.reason == "stream_options_unsupported"):
                     raise
                 self._stream_usage_supported = False
+                if self.last_attempts != 1:
+                    raise
                 message = self._read_stream(context, on_text, include_usage=False, on_usage=capture_usage)
             return self._parse_message(message)
         finally:
@@ -94,10 +102,19 @@ class OpenAICompatibleModel:
         on_usage: Callable[[object], None],
     ) -> dict[str, Any]:
         with self._open_response(self._build_request(context, stream=True, include_usage=include_usage)) as response:
+            def counted_lines() -> Iterator[bytes]:
+                for line in response:
+                    self.last_response_bytes += len(line)
+                    yield line
+
             try:
-                return read_chat_stream(response, on_text, on_usage=on_usage)
+                return read_chat_stream(counted_lines(), on_text, on_usage=on_usage)
             except ChatStreamError as exc:
                 raise ModelAdapterError(str(exc), reason=exc.reason) from None
+
+    def _reset_request_stats(self) -> None:
+        self.last_response_bytes = 0
+        self.last_attempts = 0
 
     def _record_usage(self, response: object) -> None:
         usage = response.get("usage") if isinstance(response, dict) else None
@@ -127,20 +144,49 @@ class OpenAICompatibleModel:
     @contextmanager
     def _open_response(self, request: Request) -> Iterator[HTTPResponse]:
         try:
-            with self._send(request) as response:
-                yield response
+            response = self._connect(request)
         except HTTPError as exc:
             body = _read_error_body(exc)
-            detail = _response_excerpt(body)
-            suffix = f"：{detail}" if detail else "。"
-            raise ModelAdapterError(f"模型服务返回 HTTP {exc.code}{suffix}",
-                                    reason=_http_failure_reason(exc.code, body), http_status=exc.code) from exc
-        except (OSError, HTTPException) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise ModelAdapterError(f"无法连接模型服务：{reason}", reason="transport_error") from exc
+            self.last_response_bytes += len(body)
+            reason = _http_failure_reason(exc.code, body)
+            if (reason == "http_error" and request.get_header("Accept") == "text/event-stream"
+                    and exc.code in (400, 422) and _rejects_stream_usage(body)):
+                reason = "stream_options_unsupported"
+            raise ModelAdapterError(self._http_error_message(exc.code, reason),
+                                    reason=reason, http_status=exc.code) from None
+        except (OSError, HTTPException):
+            raise ModelAdapterError("模型服务连接失败，请检查服务、网络或代理配置。",
+                                    reason="transport_error") from None
+        try:
+            with response:
+                yield response
+        except (OSError, HTTPException):
+            raise ModelAdapterError("模型服务响应读取中断，可检查连接后继续。",
+                                    reason="transport_error") from None
+
+    def _connect(self, request: Request) -> HTTPResponse:
+        # A refused connection or a temporary DNS failure precedes delivery of the POST.
+        # Share the retry limit with the stream-usage negotiation for this model round.
+        self.last_attempts += 1
+        try:
+            return self._send(request)
+        except OSError as exc:
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            preconnect = isinstance(cause, ConnectionRefusedError) or (
+                isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+            )
+            if self.last_attempts != 1 or not preconnect:
+                raise
+        sleep(0.2)
+        self.last_attempts += 1
+        return self._send(request)
+
+    def _http_error_message(self, status: int, reason: str) -> str:
+        hint = "请检查实际服务窗口与输入预算。" if reason == "context_limit" else ""
+        return f"模型服务返回 HTTP {status}。{hint}"
 
     def _send(self, request: Request) -> HTTPResponse:
-        return urlopen(request, timeout=self.timeout)
+        return self._opener.open(request, timeout=self.timeout)
 
     def _endpoint_url(self) -> str:
         parsed = urlsplit(self.base_url)
@@ -247,22 +293,31 @@ class OpenAICompatibleModel:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ModelAdapterError("模型响应缺少 choices[0].message。")
-        return cls._parse_message(message)
+        return cls._parse_message(message, expects_tools=reason == "tool_calls")
 
     @classmethod
-    def _parse_message(cls, message: dict[str, Any]) -> AssistantMessage:
+    def _parse_message(cls, message: dict[str, Any], *, expects_tools: bool = False) -> AssistantMessage:
         content = message.get("content")
         if content is None:
             content = ""
         if not isinstance(content, str):
             raise ModelAdapterError("模型响应中的 message.content 必须是字符串或 null。")
 
+        try:
+            content.encode("utf-8")
+        except UnicodeError:
+            raise ModelAdapterError("模型响应中的 message.content 含无效 Unicode。") from None
+
         raw_tool_calls = message.get("tool_calls", [])
         if raw_tool_calls is None:
             raw_tool_calls = []
         if not isinstance(raw_tool_calls, list):
-            raise ModelAdapterError("模型响应中的 message.tool_calls 必须是数组。")
+            raise ModelAdapterError("模型响应中的 message.tool_calls 必须是数组。", reason="invalid_tool_call")
         calls = tuple(cls._parse_tool_call(call, index) for index, call in enumerate(raw_tool_calls))
+        if expects_tools and not calls:
+            raise ModelAdapterError("模型响应未包含工具调用。", reason="invalid_tool_call")
+        if len({call.id for call in calls}) != len(calls):
+            raise ModelAdapterError("模型响应包含重复的工具调用 ID。", reason="invalid_tool_call")
         if not content.strip() and not calls:
             raise ModelAdapterError("模型响应既没有文本内容，也没有工具调用。")
         return AssistantMessage(content=content, tool_calls=calls)
@@ -270,27 +325,38 @@ class OpenAICompatibleModel:
     @staticmethod
     def _parse_tool_call(value: object, index: int) -> ToolCall:
         path = f"choices[0].message.tool_calls[{index}]"
+
+        def invalid(detail: str) -> ModelAdapterError:
+            return ModelAdapterError(f"{path}{detail}。", reason="invalid_tool_call")
+
         if not isinstance(value, dict):
-            raise ModelAdapterError(f"{path} 必须是 JSON object。")
+            raise invalid(" 必须是 JSON object")
+        if "type" in value and value["type"] != "function":
+            raise invalid(".type 必须是 function")
         call_id = value.get("id")
         function = value.get("function")
-        if not isinstance(call_id, str) or not call_id:
-            raise ModelAdapterError(f"{path}.id 必须是非空字符串。")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise invalid(".id 必须是非空字符串")
         if not isinstance(function, dict):
-            raise ModelAdapterError(f"{path}.function 必须是 JSON object。")
+            raise invalid(".function 必须是 JSON object")
         name = function.get("name")
-        if not isinstance(name, str) or not name:
-            raise ModelAdapterError(f"{path}.function.name 必须是非空字符串。")
+        if not isinstance(name, str) or not name.strip():
+            raise invalid(".function.name 必须是非空字符串")
 
-        arguments = function.get("arguments", "{}")
+        arguments = function.get("arguments")
         if isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments, parse_constant=_reject_json_constant)
-            except ValueError as exc:
-                detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
-                raise ModelAdapterError(f"{path}.function.arguments 不是有效 JSON：{detail}。") from exc
+                arguments = decode_model_json(arguments)
+            except (ValueError, RecursionError):
+                raise invalid(".function.arguments 不是有效 JSON") from None
         if not isinstance(arguments, dict):
-            raise ModelAdapterError(f"{path}.function.arguments 必须解码为 JSON object。")
+            raise invalid(".function.arguments 必须显式提供 JSON object")
+        try:
+            call_id.encode("utf-8")
+            name.encode("utf-8")
+            json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, RecursionError):
+            raise invalid(" 含无效 Unicode 或 JSON 值") from None
         return ToolCall(id=call_id, name=name, arguments=arguments)
 
 
@@ -308,9 +374,6 @@ class LocalSummaryModel(OpenAICompatibleModel):
             raise ValueError("--summary-base-url 必须使用 localhost、127.0.0.1 或 [::1]。")
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
-    def _send(self, request: Request) -> HTTPResponse:
-        return self._opener.open(request, timeout=self.timeout)
-
 
 class DeepSeekModel(OpenAICompatibleModel):
     """Use authenticated, non-thinking Chat Completions at DeepSeek's official endpoint."""
@@ -323,7 +386,6 @@ class DeepSeekModel(OpenAICompatibleModel):
         if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
             raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
         self._api_key = api_key
-        self._opener = build_opener(_NoRedirect())
 
     def _endpoint_url(self) -> str:
         return f"{DEEPSEEK_BASE_URL}/chat/completions"
@@ -341,25 +403,14 @@ class DeepSeekModel(OpenAICompatibleModel):
         request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         return request
 
-    @contextmanager
-    def _open_response(self, request: Request) -> Iterator[HTTPResponse]:
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                yield response
-        except HTTPError as exc:
-            body = _read_error_body(exc)
-            hints = {
-                401: "请检查 DEEPSEEK_API_KEY 是否有效。",
-                402: "请检查 DeepSeek 账户余额。",
-                429: "请求过于频繁，请稍后重试。",
-            }
-            reason = _http_failure_reason(exc.code, body)
-            hint = "请检查实际服务窗口与输入预算。" if reason == "context_limit" else hints.get(exc.code, "")
-            raise ModelAdapterError(f"DeepSeek API 返回 HTTP {exc.code}。{hint}",
-                                    reason=reason, http_status=exc.code) from None
-        except (OSError, HTTPException):
-            raise ModelAdapterError("DeepSeek API 通信失败，请检查网络、代理或 TLS 配置。",
-                                    reason="transport_error") from None
+    def _http_error_message(self, status: int, reason: str) -> str:
+        hints = {
+            401: "请检查 DEEPSEEK_API_KEY 是否有效。",
+            402: "请检查 DeepSeek 账户余额。",
+            429: "请求过于频繁，请稍后重试。",
+        }
+        hint = "请检查实际服务窗口与输入预算。" if reason == "context_limit" else hints.get(status, "")
+        return f"DeepSeek API 返回 HTTP {status}。{hint}"
 
 
 def _read_error_body(error: HTTPError) -> bytes:
@@ -388,6 +439,28 @@ def _http_failure_reason(status: int, body: bytes) -> str:
     return "http_error"
 
 
+def _rejects_stream_usage(body: bytes) -> bool:
+    try:
+        data = decode_model_json(body)
+    except (ValueError, RecursionError):
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    if (error.get("param") in ("stream_options", "include_usage", "stream_options.include_usage")
+            and error.get("code") in ("unsupported_parameter", "unknown_parameter", "unrecognized_parameter")):
+        return True
+    message = error.get("message")
+    if not isinstance(message, str):
+        return False
+    field = r"['`\"]?\b(?:stream_options(?:\.include_usage)?|include_usage)\b['`\"]?"
+    return bool(re.search(
+        rf"(?:unsupported|unknown|unrecognized) (?:request )?(?:field|parameter|argument)(?: supplied)?[: ]+{field}"
+        rf"|{field} (?:is )?(?:not supported|unsupported|not allowed)",
+        message, re.IGNORECASE,
+    ))
+
+
 def _token_count(usage: object, key: str) -> int | None:
     value = usage.get(key) if isinstance(usage, dict) else None
     return value if type(value) is int and value >= 0 else None
@@ -405,12 +478,3 @@ def _summary_text(summary: HistorySummary) -> str:
             if excerpt.assistant:
                 lines.append(f"助手：{excerpt.assistant}")
     return "\n".join(lines)
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"JSON 不允许常量 {value}。")
-
-
-def _response_excerpt(body: bytes, limit: int = 500) -> str:
-    text = body.decode("utf-8", errors="replace").strip()
-    return text if len(text) <= limit else f"{text[:limit]}…"

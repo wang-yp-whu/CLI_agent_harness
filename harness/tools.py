@@ -45,7 +45,7 @@ class RegisteredTool:
 class ToolExecution:
     result: ToolResultMessage
     status: str
-    log_fields: dict[str, int | bool] | None = None
+    log_fields: dict[str, str | int | bool] | None = None
 
 
 class ToolRegistry:
@@ -92,13 +92,17 @@ class ToolRegistry:
     ) -> ToolExecution:
         tool = self._tools.get(call.name)
         if tool is None:
-            return self._failure(call, ValueError(f"未知工具：{call.name}"))
+            return self._failure(call, ValueError("未知工具。请从已提供的工具定义中选择。"), "unknown_tool")
 
         try:
             self._validate_arguments(tool.definition.parameters, call.arguments)
+        except Exception as exc:
+            return self._failure(call, exc, "invalid_arguments")
+
+        try:
             prepared = tool.prepare(call.arguments) if tool.prepare is not None else None
         except Exception as exc:
-            return self._failure(call, exc)
+            return self._failure(call, exc, "preparation_failed")
 
         if tool.requires_approval or require_approval:
             preview = prepared.preview if prepared is not None else None
@@ -115,14 +119,14 @@ class ToolRegistry:
             self._ensure_json_value(result, path="工具结果")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         except Exception as exc:  # Keep tool failures inside the structured tool-result channel.
-            return self._failure(call, exc, effect=tool.effect)
+            return self._failure(call, exc, "execution_failed", effect=tool.effect)
 
         raw_path = (result.get("absolute_path", result.get("path"))
                     if isinstance(result, dict) and (tool.effect == "workspace_write" or tool.verifies_file) else None)
         path = raw_path if isinstance(raw_path, str) else None
         if tool.verifies_file and isinstance(result, dict) and result.get("cleanup_unconfirmed"):
             return self._failure(call, ValueError(f"无法确认验证容器已清理：{result['cleanup_unconfirmed']}"),
-                                 effect=tool.effect)
+                                 "execution_failed", effect=tool.effect)
         verified = bool(tool.verifies_file and path and isinstance(result, dict) and result.get("matched") is True
                         and result.get("exit_code") == 0 and result.get("status") == "exited")
         return ToolExecution(
@@ -131,9 +135,11 @@ class ToolRegistry:
         )
 
     @classmethod
-    def _failure(cls, call: ToolCall, exc: Exception, *, effect: ToolEffect = "none") -> ToolExecution:
+    def _failure(
+        cls, call: ToolCall, exc: Exception, reason: str, *, effect: ToolEffect = "none",
+    ) -> ToolExecution:
         message = str(exc) if isinstance(exc, (TypeError, ValueError)) else f"工具 {call.name!r} 执行失败：{exc}"
-        return ToolExecution(cls._error(call, message, "error", effect), "error")
+        return ToolExecution(cls._error(call, message, "error", effect), "error", {"failure_reason": reason})
 
     @staticmethod
     def _error(call: ToolCall, message: str, status: str, effect: ToolEffect = "none") -> ToolResultMessage:

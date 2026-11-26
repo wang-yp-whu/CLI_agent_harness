@@ -525,14 +525,20 @@ def reply_to_user(
     def measured_model(context: ModelContext) -> AssistantMessage:
         outcome: RunFields = {}
         try:
-            return invoke_model(context)
+            reply = invoke_model(context)
+            if isinstance(model, OpenAICompatibleModel):
+                outcome["validated_tool_calls"] = len(reply.tool_calls)
+            return reply
         except ModelAdapterError as exc:
             outcome.update(failure_reason=exc.reason, http_status=exc.http_status)
             raise
         finally:
             if isinstance(model, OpenAICompatibleModel):
                 actual_input, actual_output = model.last_usage
-                outcome.update(actual_input=actual_input, actual_output=actual_output)
+                outcome.update(
+                    actual_input=actual_input, actual_output=actual_output,
+                    response_bytes=model.last_response_bytes, attempts=model.last_attempts,
+                )
                 if budget_stats is not None:
                     estimate = budget_stats["estimated_input"]
                     assert type(estimate) is int
@@ -1268,6 +1274,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         return 1
     except ModelAdapterError as exc:
         print(f"模型调用失败：{exc}", file=sys.stderr)
+        if session_path is not None and has_resumable_turn(session):
+            print("已保存检查点，可用 --session PATH --resume 继续。", file=sys.stderr)
         return 1
     except (OSError, UnicodeError, SessionPersistenceError) as exc:
         print(f"错误：标准输入或输出或会话文件读写失败（{exc}）。", file=sys.stderr)
