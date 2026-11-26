@@ -1,0 +1,6 @@
+name: cli-agent-harness
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.13

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+conda=${CONDA_EXE:-conda}
+if ! command -v "$conda" >/dev/null 2>&1; then
+    printf '%s\n' '未找到 Conda。请先安装 Conda 或设置 CONDA_EXE。' >&2
+    exit 2
+fi
+exec "$conda" env create --no-default-packages --file "$root/environment.yml" "$@"

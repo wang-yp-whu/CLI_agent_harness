@@ -1,0 +1,8 @@
+{
+  "provider": "openai-compatible",
+  "model": "qwen3:8b",
+  "base_url": "http://127.0.0.1:11435/v1",
+  "context_window": 16384,
+  "reserve_output_tokens": 1024,
+  "stream": true
+}

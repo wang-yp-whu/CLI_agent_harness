@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .chat_stream import ChatStreamError, decode_model_json, read_chat_stream
-from .config import DEEPSEEK_BASE_URL, is_loopback_url, validate_base_url
+from .config import DEEPSEEK_BASE_URL, is_loopback_url, openai_compatible_endpoint, validate_base_url
 from .context import HistorySummary, ModelContext, context_json_fields
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 
@@ -190,13 +190,7 @@ class OpenAICompatibleModel:
         return self._opener.open(request, timeout=self.timeout)
 
     def _endpoint_url(self) -> str:
-        parsed = urlsplit(self.base_url)
-        path = parsed.path.rstrip("/")
-        if path.endswith("/v1"):
-            endpoint_path = f"{path}/chat/completions"
-        else:
-            endpoint_path = f"{path}/v1/chat/completions"
-        return parsed._replace(path=endpoint_path).geturl()
+        return openai_compatible_endpoint(self.base_url, "chat/completions")
 
     @classmethod
     def build_payload(cls, context: ModelContext, *, model: str) -> dict[str, Any]:
@@ -383,8 +377,7 @@ class DeepSeekModel(OpenAICompatibleModel):
         max_output_tokens: int | None = None,
     ) -> None:
         super().__init__(model=model, base_url=DEEPSEEK_BASE_URL, on_usage=on_usage, max_output_tokens=max_output_tokens)
-        if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
-            raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
+        validate_deepseek_api_key(api_key)
         self._api_key = api_key
 
     def _endpoint_url(self) -> str:
@@ -411,6 +404,11 @@ class DeepSeekModel(OpenAICompatibleModel):
         }
         hint = "请检查实际服务窗口与输入预算。" if reason == "context_limit" else hints.get(status, "")
         return f"DeepSeek API 返回 HTTP {status}。{hint}"
+
+
+def validate_deepseek_api_key(api_key: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
+        raise ValueError("DEEPSEEK_API_KEY 缺失或格式无效，请在环境变量中设置有效的 API Key。")
 
 
 def _read_error_body(error: HTTPError) -> bytes:
