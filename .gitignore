@@ -1,7 +1,16 @@
 __pycache__/
 *.py[cod]
+.DS_Store
 
+# Local credential files are never loaded by the harness.
+.env
+.env.*
+!.env.example
+
+# Default workspace runtime data (custom output locations are not covered).
 /.harness/ollama/
+/.harness/sessions/
+/.harness/logs/
 /.harness/memory.json
 /.harness/.memory.json.harness.lock
 /.harness/.memory.json.*.tmp
