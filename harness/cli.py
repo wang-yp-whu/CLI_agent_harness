@@ -27,6 +27,7 @@ from .context_strategies import (
     DEFAULT_CONTEXT_BUDGET, BudgetHistoryStrategy, ContextBudgetError,
     ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_project_rules, with_retrieved_references,
 )
+from .chat_commands import ChatInspection, handle_chat_command
 from .fake_model import respond
 from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
@@ -118,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     input_mode.add_argument(
         "--chat",
         action="store_true",
-        help="开启多轮会话。交互时按 Ctrl+D 结束，也可逐行从标准输入读取。",
+        help="开启多轮会话。输入 /help 查看交互命令，按 Ctrl+D 结束。也可逐行从标准输入读取。",
     )
     input_mode.add_argument(
         "--compare-context",
@@ -461,6 +462,7 @@ def reply_to_user(
     session_path: str | None = None,
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
+    inspection: ChatInspection | None = None,
 ) -> AgentRunResult:
     if prompt is not None and hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
@@ -525,11 +527,16 @@ def reply_to_user(
         round_number = current_round
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=context_json_fields), file=sys.stderr)
-        if log_event is not None:
-            log_event("context", {
+        if inspection is not None or log_event is not None:
+            metadata: RunFields = {
                 "round": current_round, **describe_context(context, session.messages),
                 "skills": [skill.name for skill in active_skills],
-            })
+            }
+            if inspection is not None:
+                inspection.latest_context = metadata
+                inspection.active_skills = tuple(skill.name for skill in active_skills)
+            if log_event is not None:
+                log_event("context", metadata)
 
     def save_checkpoint(current: Session) -> None:
         if session_path is not None:
@@ -539,6 +546,8 @@ def reply_to_user(
         def report_budget(stats: BudgetReport) -> None:
             nonlocal budget_stats
             budget_stats = stats
+            if inspection is not None:
+                inspection.latest_budget = stats
             print(f"[预算] 输入估算 {stats['estimated_before']} → {stats['estimated_input']} / "
                   f"{stats['input_limit']} tokens · 生成预留 {stats['reserved_output']} · "
                   f"移除历史 {stats['dropped_turns']} 轮、参考 {stats['dropped_references']} 条 · "
@@ -565,6 +574,8 @@ def reply_to_user(
         finally:
             if isinstance(model, OpenAICompatibleModel):
                 actual_input, actual_output = model.last_usage
+                if inspection is not None:
+                    inspection.latest_usage = model.last_usage
                 outcome.update(
                     actual_input=actual_input, actual_output=actual_output,
                     response_bytes=model.last_response_bytes, attempts=model.last_attempts,
@@ -608,6 +619,8 @@ def reply_to_user(
         on_checkpoint=save_checkpoint if session_path is not None else None,
         resume=prompt is None,
     )
+    if inspection is not None:
+        inspection.last_result = result
     if result.completed and not stream:
         assert result.final_message is not None
         print(result.final_message.content, flush=True)
@@ -644,6 +657,7 @@ def chat(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
+    inspection: ChatInspection | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -654,6 +668,13 @@ def chat(
         if not line:
             return 0 if all_turns_completed else 1
         if prompt := line.strip():
+            if inspection is not None and prompt.startswith("//"):
+                prompt = prompt[1:]
+            elif inspection is not None and prompt.startswith("/"):
+                command_result = handle_chat_command(prompt, inspection, out=sys.stdout, err=sys.stderr)
+                if command_result == "exit":
+                    return 0 if all_turns_completed else 1
+                continue
             with turn_usage.report():
                 result = reply_to_user(
                     session,
@@ -677,6 +698,7 @@ def chat(
                     session_path=session_path,
                     retrieve=retrieve,
                     token_budget=token_budget,
+                    inspection=inspection,
                 )
             if session_path is not None and not result.completed:
                 return 1
@@ -1330,6 +1352,15 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 system_prompt=system_prompt,
                 retrieve=retrieve,
                 token_budget=token_budget,
+                inspection=ChatInspection(
+                    session=session, tools=registry, provider=config.provider, model=config.model or "fake",
+                    strategy=strategy.name, max_rounds=config.max_rounds, token_budget=token_budget,
+                    context_budget_bytes=max_bytes if config.context_strategy == "budget" else None,
+                    workspace_root=workspace.root if workspace is not None else None,
+                    session_path=session_path, permissions=permissions, skill_catalog=skill_catalog,
+                    explicit_skills=skill_names,
+                    skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
+                ),
             )
             end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
             return code
