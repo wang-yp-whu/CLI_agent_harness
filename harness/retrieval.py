@@ -1,6 +1,7 @@
 """Lexical retrieval over saved workspace sessions."""
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from stat import S_ISREG
 
@@ -27,7 +28,8 @@ def lexical_terms(text: str) -> set[str]:
 
 
 def retrieve_references(
-    session_dir: Path, prompt: str, *, current_session: str | None = None,
+    session_dir: Path, prompt: str, *, current_session: str | None = None, allow_local: bool = False,
+    on_local_reference: Callable[[], None] | None = None,
 ) -> tuple[RetrievedReference, ...]:
     """Find excerpts from other sessions by counting shared Chinese bigrams or words."""
     query_terms = lexical_terms(prompt)
@@ -41,7 +43,7 @@ def retrieve_references(
         except FileNotFoundError:
             pass
 
-    hits: list[tuple[int, RetrievedReference]] = []
+    hits: list[tuple[int, RetrievedReference, bool]] = []
     for folder, subdirs, filenames in session_dir.walk(follow_symlinks=False):
         subdirs.sort()
         for name in sorted(filenames):
@@ -60,6 +62,8 @@ def retrieve_references(
             except (OSError, SessionPersistenceError, RecursionError):
                 continue
 
+            if session.local_only and not allow_local:
+                continue
             source = path.relative_to(session_dir).as_posix()
             best_score, best_excerpt = 0, ""
             for message in reversed(session.messages):
@@ -77,7 +81,10 @@ def retrieve_references(
                     best_excerpt.encode("utf-8")
                 except UnicodeEncodeError:
                     continue
-                hits.append((best_score, RetrievedReference(source, best_excerpt)))
+                hits.append((best_score, RetrievedReference(source, best_excerpt), session.local_only))
 
     hits.sort(key=lambda hit: (-hit[0], hit[1].source))
-    return tuple(reference for _, reference in hits[:MAX_REFERENCES])
+    selected = hits[:MAX_REFERENCES]
+    if on_local_reference is not None and any(private for _, _, private in selected):
+        on_local_reference()
+    return tuple(reference for _, reference, _ in selected)

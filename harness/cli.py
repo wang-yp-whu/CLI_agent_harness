@@ -17,7 +17,7 @@ from .agent_loop import AgentLoop, AgentRunResult, Model, RunFields, has_resumab
 from .embeddings import (
     DEFAULT_EMBEDDING_BASE_URL, DEFAULT_EMBEDDING_MODEL, EmbeddingError, OllamaEmbeddingProvider,
 )
-from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig
+from .config import DEFAULT_DEEPSEEK_MODEL, DEFAULT_MODEL_BASE_URL, RuntimeConfig, is_loopback_url
 from .context import (
     DEFAULT_CONTEXT_STRATEGY, DEFAULT_SYSTEM_PROMPT, ContextStrategy, HistorySummarizer, ModelContext,
     RetrievedReference,
@@ -32,7 +32,7 @@ from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
 from .mcp_client import MCPError, MCPServerConfig, MCPStdioClient
-from .memory import WorkspaceMemory
+from .memory import MemoryStore, retrieve_memory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import ApprovalCallback, PermissionConfigError, PermissionPolicy
 from .project_rules import ProjectRulesError, load_project_rules
@@ -133,12 +133,18 @@ def build_parser() -> argparse.ArgumentParser:
     input_mode.add_argument("--pending-tools", action="store_true", help="列出 --session 中状态未知的工具调用。")
     input_mode.add_argument("--task-status", action="store_true", help="以 JSON 查看 --session 最近一轮的任务状态。")
     input_mode.add_argument("--resolve-tool", metavar="CALL_ID", help="为首个待核对调用记录人工核对结果。")
-    input_mode.add_argument("--memory-list", action="store_true", help="列出工作区的结构化记忆。")
-    input_mode.add_argument("--memory-set", metavar="KEY", help="写入或更新工作区记忆。")
+    input_mode.add_argument("--memory-list", action="store_true", help="列出所选作用域的结构化记忆。")
+    input_mode.add_argument("--memory-set", metavar="KEY", help="写入或更新所选作用域的记忆。")
     input_mode.add_argument("--memory-delete", metavar="KEY", help="删除一条工作区记忆。")
     parser.add_argument("--memory-value", metavar="TEXT", help="--memory-set 的记忆正文。")
     parser.add_argument("--memory-source", metavar="TEXT", help="--memory-set 的来源，默认用户显式设置。")
+    parser.add_argument("--memory-scope", choices=("project", "global"), help="管理作用域，默认 project。")
+    parser.add_argument("--memory-confidence", type=float, metavar="SCORE", help="记忆置信度，范围 0–1。")
+    parser.add_argument("--memory-unconfirmed", action="store_true", help="保存待确认的条目，确认前不检索。")
+    parser.add_argument("--memory-ttl-days", type=int, metavar="DAYS", help="从本次写入起生效的天数；0 清除有效期。")
+    parser.add_argument("--memory-visibility", choices=("standard", "local-only"), help="设置记忆的模型可见范围。")
     parser.add_argument("--use-memory", action="store_true", help="将相关工作区记忆作为参考资料发送给所选模型。")
+    parser.add_argument("--use-global-memory", action="store_true", help="与 --use-memory 一起检索全局记忆。")
     parser.add_argument("--resolution-json", metavar="JSON",
                         help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
     parser.add_argument("--python-tool", action="store_true",
@@ -743,8 +749,12 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     comparing = args.compare_context is not None
     resolving = args.pending_tools or args.resolve_tool is not None
     memory_admin = args.memory_list or args.memory_set is not None or args.memory_delete is not None
-    if (memory_admin or args.use_memory) and args.workspace is None:
-        parser.error("记忆操作需要 --workspace。")
+    if (args.use_memory or (memory_admin and args.memory_scope != "global")) and args.workspace is None:
+        parser.error("项目记忆管理和对话检索需要 --workspace。")
+    if args.memory_scope is not None and not memory_admin:
+        parser.error("--memory-scope 适用于记忆管理。")
+    if args.use_global_memory and not args.use_memory:
+        parser.error("--use-global-memory 需要 --use-memory。")
     if memory_admin and any((args.use_memory, args.retrieve_sessions, args.show_config, args.list_skills,
                              args.workspace_init, args.workspace_info, args.session is not None, args.stream,
                              args.auto_skills, args.skill_matching, args.skill_embedding_model,
@@ -753,9 +763,12 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.use_memory and (resolving or args.call_tool is not None or args.workspace_init
                             or args.workspace_info or args.list_skills):
         parser.error("--use-memory 适用于对话、恢复、上下文对比或 --show-config。")
-    if ((args.memory_value is not None) != (args.memory_set is not None)
-            or (args.memory_source is not None and args.memory_set is None)):
-        parser.error("--memory-set 需要 --memory-value，可选 --memory-source。")
+    if (args.memory_value is not None) != (args.memory_set is not None):
+        parser.error("--memory-set 需要 --memory-value。")
+    if args.memory_set is None and any((args.memory_source is not None, args.memory_confidence is not None,
+                                        args.memory_ttl_days is not None, args.memory_visibility is not None,
+                                        args.memory_unconfirmed)):
+        parser.error("记忆来源、置信度、确认状态、有效期和可见范围需要 --memory-set。")
     if resolving and (args.session is None or args.show_config or args.workspace_init or args.workspace_info):
         parser.error("--pending-tools/--resolve-tool 需要 --session，且应独立运行。")
     if (args.resolution_json is not None) != (args.resolve_tool is not None):
@@ -908,26 +921,35 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown["web_search"] = True
         if args.use_memory:
             shown["use_memory"] = True
+        if args.use_global_memory:
+            shown["use_global_memory"] = True
         print(json.dumps(shown, ensure_ascii=False, indent=2))
         return 0
 
-    memory = None
-    if memory_admin or args.use_memory:
-        assert workspace is not None
+    project_memory = MemoryStore.project(workspace.root) if workspace is not None else None
+    global_memory = MemoryStore.global_store() if args.use_global_memory or args.memory_scope == "global" else None
+    allow_local_memory = config.provider == "fake" or (
+        config.provider == "openai-compatible" and is_loopback_url(config.base_url)
+    )
+    if memory_admin:
+        memory = global_memory if args.memory_scope == "global" else project_memory
+        assert memory is not None
         try:
-            memory = WorkspaceMemory(workspace.root)
             if args.memory_list:
-                print(json.dumps(memory.entries(), ensure_ascii=False, indent=2))
-                return 0
-            if args.memory_set is not None:
-                memory.update(args.memory_set, value=args.memory_value,
-                              source=args.memory_source if args.memory_source is not None else "用户显式设置")
+                print(json.dumps([asdict(entry) for entry in memory.entries()], ensure_ascii=False, indent=2))
+            elif args.memory_set is not None:
+                memory.update(
+                    args.memory_set, value=args.memory_value,
+                    source=args.memory_source if args.memory_source is not None else "用户显式设置",
+                    ttl_days=args.memory_ttl_days, confidence=args.memory_confidence,
+                    confirmed=not args.memory_unconfirmed,
+                    local_only=None if args.memory_visibility is None else args.memory_visibility == "local-only",
+                )
                 print("已保存记忆。")
-                return 0
-            if args.memory_delete is not None:
+            else:
                 memory.update(args.memory_delete)
                 print("已删除记忆。")
-                return 0
+            return 0
         except (OSError, ValueError) as exc:
             print(f"记忆操作失败：{exc}", file=sys.stderr)
             return 2
@@ -1089,6 +1111,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             save_session(session, session_path)
             print("已记录核对结果。全部调用核对后，可用 --session PATH --resume 继续。")
             return 0
+        if session.local_only and not allow_local_memory:
+            raise CheckpointError("此会话使用过仅本地记忆，请选择本地模型或新会话。")
         if session_path is not None and not comparing:
             resumable = has_resumable_turn(session)
             if args.resume and not resumable:
@@ -1105,16 +1129,27 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     retrieve: RetrieveReferences | None = None
     if args.retrieve_sessions:
         assert workspace is not None
-        retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path)
-    if memory is not None:
+        def mark_local_reference() -> None:
+            session.local_only = True
+
+        retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path,
+                           allow_local=allow_local_memory, on_local_reference=mark_local_reference)
+    if args.use_memory:
+        assert project_memory is not None
         session_retrieve = retrieve
 
         def with_memory(prompt: str) -> tuple[RetrievedReference, ...]:
             try:
-                matches = memory.retrieve(prompt)
+                matches = retrieve_memory(prompt, project_memory, global_memory, allow_local=allow_local_memory)
             except (OSError, ValueError) as exc:
                 raise MemoryReadError(f"记忆读取失败：{exc}") from exc
-            return matches + (session_retrieve(prompt) if session_retrieve is not None else ())
+            if matches.conflicts:
+                print(f"[记忆] {matches.conflicts} 条相关的全局记忆被同键项目记忆覆盖。", file=sys.stderr)
+            if matches.withheld:
+                print(f"[记忆] 已过滤 {matches.withheld} 条匹配到键的仅本地记忆。", file=sys.stderr)
+            if matches.local_only:
+                session.local_only = True
+            return matches.references + (session_retrieve(prompt) if session_retrieve is not None else ())
 
         retrieve = with_memory
 

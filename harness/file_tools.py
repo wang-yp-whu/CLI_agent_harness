@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from .memory import GLOBAL_MEMORY_DIR
 from .session import JSONValue
 from .tools import PreparedTool, PrepareTool, ToolDefinition, ToolHandler, ToolRegistry
 from .workspace import Workspace
@@ -56,7 +57,12 @@ class WorkspaceFiles:
         with self._open_root() as descriptor:
             self.root_identity = _identity(os.fstat(descriptor))
         self.protected = [(".harness",)]
-        for directory in (workspace.session_dir, workspace.run_log_dir):
+        global_memory = Path.home().resolve() / GLOBAL_MEMORY_DIR
+        if self.root.is_relative_to(global_memory):
+            raise ValueError("全局记忆目录不能作为文件工具的工作区。")
+        for directory in (workspace.session_dir, workspace.run_log_dir, global_memory):
+            if not directory.is_relative_to(self.root):
+                continue
             parts = directory.relative_to(self.root).parts
             if parts:
                 self.protected.append(tuple(part.casefold() for part in parts))
