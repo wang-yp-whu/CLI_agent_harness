@@ -32,7 +32,7 @@ from .fake_model import respond
 from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
 from .hooks import HookConfigError, HookEvent, Hooks
-from .mcp_client import MCPError, MCPServerConfig, MCPStdioClient
+from .mcp_client import MCPError, MCPServerManager, MCPServiceStatus
 from .memory import MemoryStore, retrieve_memory
 from .model_adapter import DeepSeekModel, LocalSummaryModel, ModelAdapterError, OpenAICompatibleModel
 from .permissions import ApprovalCallback, PermissionConfigError, PermissionPolicy
@@ -201,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mcp-config",
         metavar="PATH",
-        help="启动一个可信的 MCP stdio 服务；未在本地配置为只读的工具默认需要审批。",
+        help="启动一个或多个可信的 MCP stdio 服务。未在本地配置为只读的工具默认需要审批。",
     )
     parser.add_argument(
         "--skills-dir",
@@ -1290,30 +1290,30 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     else:
         model = respond
 
+    mcp_manager = None
     if mcp_config is not None:
-        mcp_stage = "config"
         try:
-            if run_log is not None:
-                run_log.session_event(session.id, "mcp_status", status="connecting")
-            mcp_client = MCPStdioClient(
-                MCPServerConfig.load(mcp_config), warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
+            def on_mcp_status(status: MCPServiceStatus) -> None:
+                if run_log is not None:
+                    run_log.session_event(
+                        session.id, "mcp_status", service=status.name, prefix=status.prefix,
+                        status=status.status, tool_count=status.tool_count, stage=status.stage,
+                        error_type=status.error_type, restart_count=status.restart_count,
+                    )
+
+            mcp_manager = MCPServerManager.load(
+                mcp_config, warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
             )
-            resources.callback(mcp_client.close)
-            mcp_stage = "connect"
-            mcp_client.connect()
-            mcp_stage = "register_tools"
-            registered = mcp_client.register_tools(registry)
-            if run_log is not None:
-                run_log.session_event(session.id, "mcp_status", status="ready", tool_count=len(registered))
-            print(f"[MCP] 已加载 {len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
+            resources.callback(mcp_manager.close)
+            registered = mcp_manager.connect_and_register(registry, on_status=on_mcp_status)
+            ready_count = sum(item.status == "ready" for item in mcp_manager.statuses())
+            print(f"[MCP] 已加载 {ready_count} 个服务、{len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
         except KeyboardInterrupt:
-            if run_log is not None:
-                run_log.session_event(session.id, "mcp_status", status="cancelled", stage=mcp_stage)
             print("\n已取消。", file=sys.stderr)
             return 130
         except (MCPError, OSError, ValueError) as exc:
-            if run_log is not None:
-                run_log.session_event(session.id, "mcp_status", status="error", stage=mcp_stage,
+            if mcp_manager is None and run_log is not None:
+                run_log.session_event(session.id, "mcp_status", status="error", stage="config",
                                       error_type=type(exc).__name__)
             print(f"MCP 加载失败：{exc}", file=sys.stderr)
             return 2
@@ -1375,6 +1375,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     session_path=session_path, permissions=permissions, skill_catalog=skill_catalog,
                     explicit_skills=skill_names,
                     skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
+                    mcp_statuses=mcp_manager.statuses if mcp_manager is not None else None,
                 ),
             )
             end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"

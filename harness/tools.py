@@ -84,6 +84,12 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return tool is not None and tool.requires_approval
 
+    def merge(self, discovered: "ToolRegistry") -> None:
+        """Publish a validated catalog as a unit after checking for collisions."""
+        if self._tools.keys() & discovered._tools.keys():
+            raise ValueError("工具清单与已注册的工具名称冲突。")
+        self._tools.update(discovered._tools)
+
     def execute(self, call: ToolCall, *, approve: ApprovalCallback | None = None) -> ToolResultMessage:
         return self.dispatch(call, approve=approve).result
 

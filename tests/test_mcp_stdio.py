@@ -13,7 +13,7 @@ from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 from harness.cli import main
-from harness.mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPStdioClient
+from harness.mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPServerManager, MCPStdioClient
 from harness.session import AssistantMessage, ToolCall
 from harness.tools import ToolRegistry
 
@@ -58,6 +58,8 @@ for line in sys.stdin:
             'inputSchema': {'type': 'object', 'properties': {'payload': {'type': 'string'}}},
             'annotations': {'readOnlyHint': True},
         }]}
+        if mode == 'invalid-schema':
+            result['tools'].append({'name': 'invalid', 'inputSchema': {'type': 'unsupported'}})
     else:
         Path('calls').open('a').write('called\n')
         if mode == 'group':
@@ -269,7 +271,8 @@ class MCPStdioTests(unittest.TestCase):
         self.assertIn("done", out.getvalue())
         events = [json.loads(line) for line in log.read_text().splitlines()]
         service = [item for item in events if item["event"] == "mcp_status"]
-        self.assertEqual([item["status"] for item in service], ["connecting", "ready"])
+        self.assertEqual([item["status"] for item in service], ["connecting", "ready", "disconnected"])
+        self.assertEqual((service[-1]["service"], service[-1]["stage"]), ("default", "tools/call"))
         self.assertEqual(service[-1]["tool_count"], 1)
         event = next(item for item in events if item["event"] == "tool_end")
         self.assertEqual((event["tool"], event["status"], event["is_error"]), ("mcp_inspect", "error", True))
@@ -304,3 +307,78 @@ class MCPStdioTests(unittest.TestCase):
         model.assert_not_called()
         self.assertIn("MCP 加载失败", err.getvalue())
         self.assertIn("initialize 超时", err.getvalue())
+
+    def write_config(self, servers):
+        self.config.write_text(json.dumps({"servers": servers}), encoding="utf-8")
+
+    def server_entry(self, name, mode="normal", **options):
+        return {"name": name, "command": sys.executable, "args": [str(self.server), mode],
+                "cwd": "server-work", **options}
+
+    def test_multi_service_chat_routes_tools_and_reports_failure_stage(self):
+        self.write_config([
+            self.server_entry("alpha", "partial", timeouts={"call": 0.2}),
+            self.server_entry("broken", "invalid-schema"),
+            self.server_entry("beta", prefix="custom_", env={"EXPLICIT": "beta"},
+                              tool_effects={"inspect": "read_only"}),
+        ])
+
+        def model(context):
+            names = {tool.name for tool in context.tools}
+            self.assertTrue({"alpha_inspect", "custom_inspect"} <= names)
+            self.assertNotIn("broken_inspect", names)
+            if len(context.current_turn) == 1:
+                return AssistantMessage(tool_calls=(ToolCall("alpha-id", "alpha_inspect", {}),
+                                                     ToolCall("beta-id", "custom_inspect", {})))
+            alpha, beta = context.current_turn[-2:]
+            self.assertTrue(alpha.is_error)
+            self.assertIn("tools/call 超时", alpha.content)
+            self.assertFalse(beta.is_error)
+            self.assertEqual(json.loads(json.loads(beta.content))[2], "beta")
+            return AssistantMessage("done")
+
+        log = self.root / "mcp.jsonl"
+        with (patch("harness.cli.respond", side_effect=model) as respond,
+              patch("sys.stdin", TerminalInput("/help\n/mcp\ninspect\ny\n/mcp\n/exit\n")),
+              redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out):
+            code = main(["--chat", "--mcp-config", str(self.config), "--run-log", str(log)])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(respond.call_count, 2)
+        self.assertIn("alpha [ready]", out.getvalue())
+        self.assertIn("alpha [disconnected]", out.getvalue())
+        self.assertIn("broken [error]", out.getvalue())
+        self.assertIn("beta [ready]", out.getvalue())
+        self.assertIn("[审批] alpha_inspect", err.getvalue())
+        self.assertNotIn("[审批] custom_inspect", err.getvalue())
+        self.assertEqual((self.work / "calls").read_text(), "called\ncalled\n")
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        service_stages = {(item["service"], item["status"], item["stage"], item["restart_count"])
+                          for item in events if item["event"] == "mcp_status"}
+        self.assertIn(("broken", "error", "register_tools", 0), service_stages)
+        self.assertIn(("alpha", "disconnected", "tools/call", 0), service_stages)
+
+    def test_multi_server_permissions_filter_raw_tool_names(self):
+        self.write_config([
+            self.server_entry("hidden", permissions={"deny": ["inspect"]}),
+            self.server_entry("empty", permissions={"allow": []}),
+            self.server_entry("approved", permissions={"allow": ["inspect"], "require_approval": ["inspect"]},
+                              tool_effects={"inspect": "read_only"}),
+        ])
+        manager = MCPServerManager.load(str(self.config))
+        self.addCleanup(manager.close)
+        registry = ToolRegistry()
+        self.assertEqual(manager.connect_and_register(registry), ("approved_inspect",))
+        self.assertEqual(registry.dispatch(ToolCall("call", "approved_inspect", {})).status, "approval_denied")
+        self.assertFalse((self.work / "calls").exists())
+
+    def test_multi_server_rejects_ambiguous_namespaces_and_invalid_policy(self):
+        for entries in (
+            [self.server_entry("a"), self.server_entry("a")],
+            [self.server_entry("a", prefix="same_"), self.server_entry("b", prefix="same_")],
+            [self.server_entry("a"), self.server_entry("a_nested")],
+            [self.server_entry("a", prefix="")],
+            [self.server_entry("a", permissions={"deny": None})],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(MCPConfigError):
+                self.write_config(entries)
+                MCPServerManager.load(str(self.config))
