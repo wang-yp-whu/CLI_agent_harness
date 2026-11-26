@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .chat_stream import ChatStreamError, decode_model_json, read_chat_stream
-from .config import DEEPSEEK_BASE_URL, validate_base_url
+from .config import DEEPSEEK_BASE_URL, is_loopback_url, validate_base_url
 from .context import HistorySummary, ModelContext, context_json_fields
 from .session import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
 
@@ -55,7 +55,8 @@ class OpenAICompatibleModel:
         self.last_response_bytes = 0
         self.last_attempts = 0
         self._stream_usage_supported = True
-        self._opener = build_opener(_NoRedirect())
+        handlers = [ProxyHandler({}), _NoRedirect()] if is_loopback_url(base_url) else [_NoRedirect()]
+        self._opener = build_opener(*handlers)
 
     def __call__(self, context: ModelContext) -> AssistantMessage:
         self._reset_request_stats()
@@ -372,7 +373,6 @@ class LocalSummaryModel(OpenAICompatibleModel):
         super().__init__(model=model, base_url=base_url, on_usage=on_usage)
         if urlsplit(base_url).hostname not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("--summary-base-url 必须使用 localhost、127.0.0.1 或 [::1]。")
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
 
 class DeepSeekModel(OpenAICompatibleModel):

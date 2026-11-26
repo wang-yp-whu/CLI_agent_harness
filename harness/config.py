@@ -1,6 +1,7 @@
 """Runtime settings shared by the CLI and the harness."""
 
 from dataclasses import dataclass
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from .context import DEFAULT_CONTEXT_STRATEGY
@@ -63,3 +64,15 @@ def validate_base_url(value: str) -> None:
         raise ValueError(error)
     if url.username is not None or "?" in value or "#" in value:
         raise ValueError("--base-url 不能包含凭据、查询参数或片段。")
+
+
+def is_loopback_url(value: str | None) -> bool:
+    if value is None:
+        return False
+    host = urlsplit(value).hostname
+    if host == "localhost":
+        return True
+    try:
+        return host is not None and ip_address(host).is_loopback
+    except ValueError:
+        return False

@@ -113,6 +113,7 @@ def _encode_session(session: Session, checkpoint: str) -> dict[str, JSONValue]:
         "version": SESSION_FORMAT_VERSION,
         "messages": [_encode_message(message) for message in session.messages],
         "last_checkpoint": checkpoint,
+        **({"local_only": True} if session.local_only else {}),
     }
 
 
@@ -123,7 +124,14 @@ def _decode_session(value: object) -> Session:
         raise SessionPersistenceError(
             f"不支持的版本 {version!r}，当前版本为 {SESSION_FORMAT_VERSION}。"
         )
-    _require_keys(document, {"version", "messages"} if version == 1 else {"version", "messages", "last_checkpoint"})
+    keys = {"version", "messages"}
+    if version != 1:
+        keys.add("last_checkpoint")
+        if "local_only" in document:
+            if document["local_only"] is not True:
+                raise SessionPersistenceError("local_only 必须为 true。")
+            keys.add("local_only")
+    _require_keys(document, keys)
     raw_messages = document["messages"]
     if not isinstance(raw_messages, list):
         raise SessionPersistenceError("messages 必须是数组。")
@@ -131,6 +139,7 @@ def _decode_session(value: object) -> Session:
     session = Session()
     if version != 1:
         session.last_checkpoint = _string(document["last_checkpoint"], "last_checkpoint")
+        session.local_only = document.get("local_only", False)
     for index, raw_message in enumerate(raw_messages):
         try:
             session.append(_decode_message(raw_message, version=version))
