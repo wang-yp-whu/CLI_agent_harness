@@ -43,7 +43,8 @@ from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResul
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
 from .skills import Skill, SkillCatalog, SkillError
 from .skill_matching import (
-    HybridSkillSelector, LexicalSkillSelector, SemanticSkillSelector, SkillSelector,
+    DEFAULT_SEMANTIC_THRESHOLD, QWEN3_EMBEDDING_THRESHOLD, QWEN3_QUERY_PREFIX,
+    HybridSkillSelector, LexicalSkillSelector, SemanticSkillSelector, SkillMatchReport, SkillSelector,
 )
 from .tools import ToolRegistry, build_default_tool_registry
 from .task_state import CheckpointError, pending_tools, task_state
@@ -232,7 +233,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="SCORE",
-        help="语义相似度最低阈值，范围 0–1（默认 0.55，尚待真实语料校准）。",
+        help=f"语义相似度最低阈值，范围 0–1（默认模型 {QWEN3_EMBEDDING_THRESHOLD}，"
+             f"其他模型 {DEFAULT_SEMANTIC_THRESHOLD}）。",
+    )
+    parser.add_argument(
+        "--skill-debug",
+        action="store_true",
+        help="将自动匹配候选分数和选择理由以 JSON 输出到标准错误。",
     )
     parser.add_argument(
         "--list-skills",
@@ -482,7 +489,7 @@ def reply_to_user(
         )
     if automatic_skills:
         method = "语义" if isinstance(skill_selector, SemanticSkillSelector) else (
-            "语义（词法回退）" if isinstance(skill_selector, HybridSkillSelector) else "词法"
+            "自动" if isinstance(skill_selector, HybridSkillSelector) else "词法"
         )
         print(
             f"[Skill] {method}匹配：{', '.join(skill.name for skill in automatic_skills)}",
@@ -805,9 +812,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("技能参数适用于对话和 --list-skills。")
     if not args.auto_skills and any((
         args.skill_matching is not None, args.skill_embedding_model is not None,
-        args.skill_embedding_url is not None, args.skill_threshold is not None,
+        args.skill_embedding_url is not None, args.skill_threshold is not None, args.skill_debug,
     )):
-        parser.error("--skill-matching、Embedding 参数和 --skill-threshold 需要 --auto-skills。")
+        parser.error("--skill-matching、Embedding 参数、--skill-threshold 和 --skill-debug 需要 --auto-skills。")
     if args.auto_skills and (resolving or memory_admin):
         parser.error("--auto-skills 只适用于普通模型对话。")
     if args.skill_threshold is not None and not 0.0 <= args.skill_threshold <= 1.0:
@@ -830,7 +837,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         if args.workspace is None:
             parser.error("--workspace-init/--workspace-info 需要 --workspace。")
         if args.show_config or any((
-            args.list_skills, args.skills, args.skills_dir, args.auto_skills, args.skill_matching,
+            args.list_skills, args.skills, args.skills_dir, args.auto_skills, args.skill_matching, args.skill_debug,
             args.skill_embedding_model, args.skill_embedding_url, args.skill_threshold,
             args.session is not None,
             args.run_log is not None, args.hooks_config is not None,
@@ -966,25 +973,35 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             ], ensure_ascii=False, indent=2))
             return 0
 
+    def report_skill_matches(report: SkillMatchReport) -> None:
+        print("[Skill debug] " + json.dumps(asdict(report), ensure_ascii=False), file=sys.stderr, flush=True)
+
     skill_selector: SkillSelector | None = None
     if args.auto_skills:
         matching = args.skill_matching or "semantic"
         try:
+            on_report = report_skill_matches if args.skill_debug else None
+            lexical_selector = LexicalSkillSelector(on_report=on_report)
             if matching == "lexical":
-                skill_selector = LexicalSkillSelector()
+                skill_selector = lexical_selector
             else:
+                embedding_model = args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL
+                use_qwen_profile = embedding_model == DEFAULT_EMBEDDING_MODEL
+                default_threshold = QWEN3_EMBEDDING_THRESHOLD if use_qwen_profile else DEFAULT_SEMANTIC_THRESHOLD
                 provider = OllamaEmbeddingProvider(
-                    model=args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL,
+                    model=embedding_model,
                     base_url=args.skill_embedding_url or DEFAULT_EMBEDDING_BASE_URL,
                 )
                 semantic_selector = SemanticSkillSelector(
                     provider=provider,
-                    threshold=0.55 if args.skill_threshold is None else args.skill_threshold,
+                    threshold=default_threshold if args.skill_threshold is None else args.skill_threshold,
+                    query_prefix=QWEN3_QUERY_PREFIX if use_qwen_profile else "",
+                    on_report=on_report,
                 )
                 if matching == "hybrid":
                     skill_selector = HybridSkillSelector(
                         semantic=semantic_selector,
-                        lexical=LexicalSkillSelector(),
+                        lexical=lexical_selector,
                         on_fallback=lambda exc: print(
                             f"[Skill] 本地语义匹配失败，显式回退到词法匹配：{exc}",
                             file=sys.stderr,

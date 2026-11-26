@@ -43,6 +43,14 @@ class Skill:
 
 
 @dataclass(frozen=True, slots=True)
+class LexicalSkillMatch:
+    skill: Skill
+    overlap: int
+    coverage: float
+    eligible: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SkillCatalog:
     skills: tuple[Skill, ...]
 
@@ -89,12 +97,15 @@ class SkillCatalog:
         """
         if max_skills < 1:
             raise ValueError("max_skills 必须是正整数。")
+        return tuple(match.skill for match in self.rank_relevance(prompt) if match.eligible)[:max_skills]
+
+    def rank_relevance(self, prompt: str) -> tuple[LexicalSkillMatch, ...]:
         prompt_terms = _description_terms(prompt)
         if not prompt_terms:
             return ()
 
-        ranked: list[tuple[int, float, int, Skill]] = []
-        for order, skill in enumerate(self.skills):
+        ranked = []
+        for skill in self.skills:
             description_terms = _description_terms(skill.description)
             overlap = prompt_terms & description_terms
             # Two Chinese bigrams reduce accidental matches. A single distinctive
@@ -103,12 +114,13 @@ class SkillCatalog:
                 len(term) >= 4 and not ("\u3400" <= term[0] <= "\u9fff")
                 for term in overlap
             )
-            if len(overlap) >= 2 or distinctive_english:
-                coverage = len(overlap) / len(description_terms)
-                ranked.append((len(overlap), coverage, order, skill))
+            ranked.append(LexicalSkillMatch(
+                skill, len(overlap), len(overlap) / len(description_terms) if description_terms else 0.0,
+                len(overlap) >= 2 or distinctive_english,
+            ))
 
-        ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
-        return tuple(row[3] for row in ranked[:max_skills])
+        ranked.sort(key=lambda match: (-match.overlap, -match.coverage))
+        return tuple(ranked)
 
     @staticmethod
     def system_prompt(

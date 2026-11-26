@@ -11,6 +11,28 @@ from .embeddings import EmbeddingError, EmbeddingProvider
 from .skills import Skill, SkillCatalog
 
 
+DEFAULT_SEMANTIC_THRESHOLD = 0.55
+QWEN3_EMBEDDING_THRESHOLD = 0.58
+QWEN3_QUERY_PREFIX = (
+    "Instruct: Given a user task, retrieve the skill descriptions that are relevant and needed to complete it."
+    "\nQuery:"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SkillDecision:
+    name: str
+    score: float | int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkillMatchReport:
+    method: str
+    threshold: float | None
+    candidates: tuple[SkillDecision, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class SkillMatch:
     skill: Skill
@@ -26,20 +48,33 @@ class SkillSelector(Protocol):
 @dataclass(frozen=True, slots=True)
 class LexicalSkillSelector:
     max_skills: int = 3
+    on_report: Callable[[SkillMatchReport], None] | None = None
 
     def __post_init__(self) -> None:
         if self.max_skills < 1:
             raise ValueError("自动选择的技能数量上限必须为正整数。")
 
     def select(self, catalog: SkillCatalog, prompt: str) -> tuple[Skill, ...]:
-        return catalog.select_relevant(prompt, max_skills=self.max_skills)
+        if self.on_report is None:
+            return catalog.select_relevant(prompt, max_skills=self.max_skills)
+        ranked = catalog.rank_relevance(prompt)
+        selected = tuple(match.skill for match in ranked if match.eligible)[:self.max_skills]
+        selected_names = {skill.name for skill in selected}
+        decisions = tuple(SkillDecision(
+            match.skill.name, match.overlap,
+            "selected" if match.skill.name in selected_names else "limit" if match.eligible else "insufficient_overlap",
+        ) for match in ranked)
+        self.on_report(SkillMatchReport("lexical", None, decisions))
+        return selected
 
 
 @dataclass(slots=True)
 class SemanticSkillSelector:
     provider: EmbeddingProvider
-    threshold: float = 0.55
+    threshold: float = DEFAULT_SEMANTIC_THRESHOLD
     max_skills: int = 3
+    query_prefix: str = ""
+    on_report: Callable[[SkillMatchReport], None] | None = None
     _description_vectors: dict[str, tuple[float, ...]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -62,7 +97,7 @@ class SemanticSkillSelector:
             for description, vector in zip(batch, vectors, strict=True):
                 self._description_vectors[description] = _validate_vector(vector)
 
-        query_vectors = self.provider.embed((prompt,))
+        query_vectors = self.provider.embed((self.query_prefix + prompt,))
         if len(query_vectors) != 1:
             raise EmbeddingError("Embedding 服务没有返回用户输入的向量。")
         query_vector = _validate_vector(query_vectors[0])
@@ -76,10 +111,17 @@ class SemanticSkillSelector:
         return tuple(match for _, match in matches)
 
     def select(self, catalog: SkillCatalog, prompt: str) -> tuple[Skill, ...]:
-        return tuple(
-            match.skill for match in self.rank(catalog, prompt)
-            if match.score >= self.threshold
-        )[:self.max_skills]
+        ranked = self.rank(catalog, prompt)
+        selected = tuple(match.skill for match in ranked if match.score >= self.threshold)[:self.max_skills]
+        if self.on_report is not None:
+            selected_names = {skill.name for skill in selected}
+            decisions = tuple(SkillDecision(
+                match.skill.name, round(match.score, 6),
+                "selected" if match.skill.name in selected_names else
+                "limit" if match.score >= self.threshold else "below_threshold",
+            ) for match in ranked)
+            self.on_report(SkillMatchReport("semantic", self.threshold, decisions))
+        return selected
 
 
 @dataclass(frozen=True, slots=True)
