@@ -42,6 +42,7 @@ from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, describe_context, open_run_log, replay_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
+from .shell_tool import register_shell_tool
 from .skills import Skill, SkillCatalog, SkillError
 from .skill_matching import (
     DEFAULT_SEMANTIC_THRESHOLD, QWEN3_EMBEDDING_THRESHOLD, QWEN3_QUERY_PREFIX,
@@ -150,6 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
     parser.add_argument("--python-tool", action="store_true",
                         help="启用 Docker 隔离的单文件 Python 验证，需要 --workspace。")
+    parser.add_argument("--shell-tool", action="store_true",
+                        help="启用离线容器的只读文件诊断，需要 --workspace 和本地 Docker。")
     parser.add_argument("--web-search", action="store_true",
                         help="启用 Brave 网页搜索工具；需要 BRAVE_SEARCH_API_KEY，查询将离开本机且每次调用都需确认。")
     parser.add_argument(
@@ -715,7 +718,7 @@ def approve_tool(call: ToolCall, preview: str | None = None) -> bool:
         label = f"{call.name}({arguments})，允许？"
     else:
         print(f"[审批] {call.name}\n{preview}", file=sys.stderr)
-        label = "应用以上文件变更？"
+        label = "运行以上只读命令？" if call.name == "run_shell" else "应用以上文件变更？"
     print(f"[审批] {label}[y/N] ", end="", file=sys.stderr, flush=True)
     try:
         answer = input()
@@ -831,6 +834,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--resolve-tool 与 --resolution-json 必须一起使用。")
     if args.python_tool and (args.workspace is None or args.workspace_init or args.workspace_info or args.list_skills):
         parser.error("--python-tool 需要 --workspace，适用于对话和工具调用。")
+    if args.shell_tool and (args.workspace is None or args.workspace_init or args.workspace_info
+                            or args.list_skills or resolving or memory_admin):
+        parser.error("--shell-tool 需要 --workspace，适用于对话、恢复、上下文对比或 --call-tool。")
     if args.web_search and (args.workspace_init or args.workspace_info or args.list_skills or resolving or memory_admin):
         parser.error("--web-search 适用于模型对话、恢复、上下文对比或 --call-tool。")
     token_budget = None
@@ -973,6 +979,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             shown["file_tools"] = True
         if args.python_tool:
             shown["python_tool"] = True
+        if args.shell_tool:
+            shown["shell_tool"] = True
         if args.web_search:
             shown["web_search"] = True
         if args.use_memory:
@@ -1126,6 +1134,13 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             register_python_tool(registry, workspace)
         except OSError as exc:
             print(f"Python 工具初始化失败：{exc}", file=sys.stderr)
+            return 2
+    if args.shell_tool:
+        assert workspace is not None
+        try:
+            register_shell_tool(registry, workspace)
+        except (OSError, ValueError) as exc:
+            print(f"只读容器工具初始化失败：{exc}", file=sys.stderr)
             return 2
     if args.web_search:
         api_key = os.environ.get("BRAVE_SEARCH_API_KEY", "")
