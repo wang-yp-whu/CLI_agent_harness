@@ -466,6 +466,7 @@ def reply_to_user(
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
     inspection: ChatInspection | None = None,
+    before_context: Callable[[], None] | None = None,
 ) -> AgentRunResult:
     if prompt is not None and hooks is not None:
         hooks.emit(HookEvent.USER_INPUT)
@@ -615,6 +616,7 @@ def reply_to_user(
         permissions=permissions,
         approve_tool=approve_tool,
         system_prompt=SkillCatalog.system_prompt(active_skills, base=system_prompt),
+        before_context=before_context,
     ).run(
         session,
         on_context=observe_context,
@@ -661,6 +663,7 @@ def chat(
     retrieve: RetrieveReferences | None = None,
     token_budget: TokenBudget | None = None,
     inspection: ChatInspection | None = None,
+    before_context: Callable[[], None] | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -702,6 +705,7 @@ def chat(
                     retrieve=retrieve,
                     token_budget=token_budget,
                     inspection=inspection,
+                    before_context=before_context,
                 )
             if session_path is not None and not result.completed:
                 return 1
@@ -1300,6 +1304,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                         status=status.status, tool_count=status.tool_count,
                         capabilities=list(status.capabilities), stage=status.stage,
                         error_type=status.error_type, restart_count=status.restart_count,
+                        health=status.health, latency_ms=status.latency_ms,
                     )
 
             mcp_manager = MCPServerManager.load(
@@ -1368,6 +1373,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 system_prompt=system_prompt,
                 retrieve=retrieve,
                 token_budget=token_budget,
+                before_context=mcp_manager.refresh_tools if mcp_manager is not None else None,
                 inspection=ChatInspection(
                     session=session, tools=registry, provider=config.provider, model=config.model or "fake",
                     strategy=strategy.name, max_rounds=config.max_rounds, token_budget=token_budget,
@@ -1377,6 +1383,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     explicit_skills=skill_names,
                     skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
                     mcp_statuses=mcp_manager.statuses if mcp_manager is not None else None,
+                    mcp_check=mcp_manager.check_health if mcp_manager is not None else None,
                 ),
             )
             end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
@@ -1409,6 +1416,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 session_path=session_path,
                 retrieve=retrieve,
                 token_budget=token_budget,
+                before_context=mcp_manager.refresh_tools if mcp_manager is not None else None,
             )
         end_reason = result.stop_reason
         return 0 if result.completed else 1
