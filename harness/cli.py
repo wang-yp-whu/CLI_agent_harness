@@ -28,6 +28,7 @@ from .context_strategies import (
     ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_project_rules, with_retrieved_references,
 )
 from .chat_commands import ChatInspection, handle_chat_command
+from .doctor import EMBEDDING_TIMEOUT, check_services
 from .fake_model import respond
 from .file_tools import register_file_tools
 from .history_summarizer import HistorySummaryError, ModelHistorySummarizer
@@ -42,6 +43,7 @@ from .retrieval import retrieve_references
 from .run_log import JsonlRunLog, RunLogError, describe_context, open_run_log, replay_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
+from .settings import DEFAULTS as RUNTIME_DEFAULTS, apply_runtime_settings
 from .shell_tool import register_shell_tool
 from .skills import Skill, SkillCatalog, SkillError
 from .skill_matching import (
@@ -106,7 +108,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python3 -m harness",
         description=PROGRAM_DESCRIPTION,
     )
+    parser.add_argument("--config", metavar="PATH", help="读取运行设置 JSON；也可设置 HARNESS_CONFIG。")
     input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument("--doctor", action="store_true", help="检查已配置的模型、摘要和本地 Embedding 服务。")
     input_mode.add_argument(
         "prompt",
         nargs="?",
@@ -158,7 +162,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         choices=("fake", "openai-compatible", "deepseek"),
-        default="fake",
         help="模型后端（默认 fake；本地兼容服务使用 openai-compatible；云端使用 deepseek）。",
     )
     parser.add_argument(
@@ -174,8 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-rounds",
         type=int,
-        default=8,
-        help="每次运行的模型调用轮数上限（默认 %(default)s）。",
+        help=f"每次运行的模型调用轮数上限（默认 {RUNTIME_DEFAULTS['max_rounds']}）。",
     )
     parser.add_argument(
         "--session",
@@ -218,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--auto-skills",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="按每轮输入与 Skill description 的语义相似度选择并注入最多 3 个技能。",
     )
     parser.add_argument(
@@ -296,8 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--context-strategy",
         choices=context_strategies.names,
-        default=DEFAULT_CONTEXT_STRATEGY,
-        help="选择上下文组装策略（默认 %(default)s）。",
+        help=f"选择上下文组装策略（默认 {DEFAULT_CONTEXT_STRATEGY}）。",
     )
     parser.add_argument(
         "--context-budget",
@@ -332,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stream",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="实时输出文本增量，并将工具进度写入标准错误。",
     )
     return parser
@@ -760,6 +761,12 @@ def main(argv: list[str] | None = None) -> int:
         return _main(argv, resources)
 
 
+def _skill_threshold(explicit: float | None, model: str) -> float:
+    if explicit is not None:
+        return explicit
+    return QWEN3_EMBEDDING_THRESHOLD if model == DEFAULT_EMBEDDING_MODEL else DEFAULT_SEMANTIC_THRESHOLD
+
+
 def _main(argv: list[str] | None, resources: ExitStack) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -798,7 +805,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             print(f"任务状态读取失败：{exc}", file=sys.stderr)
             return 2
 
+    if args.doctor:
+        allowed = RUNTIME_DEFAULTS.keys() | {"doctor", "config"}
+        defaults = vars(parser.parse_args([]))
+        if any(value != defaults[name] for name, value in vars(args).items() if name not in allowed):
+            parser.error("--doctor 只能与运行设置一起使用，不读取会话、工作区或工具配置。")
+
+    admin = any((args.call_tool is not None, args.workspace_init, args.workspace_info, args.list_skills,
+                 args.pending_tools, args.resolve_tool is not None, args.memory_list,
+                 args.memory_set is not None, args.memory_delete is not None))
     try:
+        setting_sources = apply_runtime_settings(args, os.environ, enabled=not admin)
         config = RuntimeConfig(
             model=args.model,
             base_url=args.base_url,
@@ -881,12 +898,15 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.list_skills and (args.prompt is not None or args.call_tool is not None or args.chat or comparing
                              or args.auto_skills):
         parser.error("--list-skills 不能与输入、--call-tool、--chat、--compare-context 或 --auto-skills 一起使用。")
-    if (args.list_skills or args.skills or args.auto_skills) and args.skills_dir is None and args.workspace is None:
+    if args.show_config and (args.skills_dir is not None or args.skills or args.list_skills):
+        parser.error("--show-config 不加载技能目录或具体技能。")
+    needs_skill_dir = args.list_skills or args.skills or (args.auto_skills and not (args.show_config or args.doctor))
+    if needs_skill_dir and args.skills_dir is None and args.workspace is None:
         parser.error("使用 --skill、--auto-skills 或 --list-skills 时需要 --skills-dir 或 --workspace。")
     if (args.skills_dir is not None or args.skills or args.auto_skills or args.list_skills
             or args.skill_matching is not None or args.skill_embedding_model is not None
             or args.skill_embedding_url is not None or args.skill_threshold is not None) and (
-        args.call_tool is not None or args.show_config or comparing
+        args.call_tool is not None or comparing
     ):
         parser.error("技能参数适用于对话和 --list-skills。")
     if not args.auto_skills and any((
@@ -930,7 +950,7 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.tool_args is not None and args.call_tool is None:
         parser.error("--tool-args 只能与 --call-tool 一起使用。")
 
-    if args.stream and (args.call_tool is not None or args.show_config or comparing):
+    if args.stream and (args.call_tool is not None or comparing):
         parser.error("--stream 适用于单轮对话和 --chat。")
 
     max_bytes = args.context_budget if args.context_budget is not None else DEFAULT_CONTEXT_BUDGET
@@ -945,14 +965,41 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     request_usage = report_request_usage if turn_usage.enabled else None
     summarizer: HistorySummarizer = ExtractiveHistorySummarizer()
+    summary_settings = None
     if args.summary_model is not None:
         summary_url = args.summary_base_url if args.summary_base_url is not None else DEFAULT_MODEL_BASE_URL
+        summary_settings = (args.summary_model, summary_url)
         try:
             summarizer = ModelHistorySummarizer(LocalSummaryModel(
                 model=args.summary_model, base_url=summary_url, on_usage=on_usage,
             ))
         except ValueError as exc:
             parser.error(str(exc))
+
+    matching = (args.skill_matching or "semantic") if args.auto_skills else None
+    embedding_provider = None
+    embedding_model = args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL
+    embedding_url = args.skill_embedding_url or DEFAULT_EMBEDDING_BASE_URL
+    if matching in {"semantic", "hybrid"}:
+        try:
+            probe_timeout = {"timeout": EMBEDDING_TIMEOUT} if args.doctor else {}
+            embedding_provider = OllamaEmbeddingProvider(
+                model=embedding_model, base_url=embedding_url,
+                **probe_timeout,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    if args.doctor:
+        try:
+            checks = check_services(config, deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+                                    summary=summary_settings, embedding=embedding_provider)
+        except KeyboardInterrupt:
+            print("\n已取消诊断。", file=sys.stderr)
+            return 130
+        ok = all(check["status"] != "error" for check in checks)
+        print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
 
     workspace = None
     if args.workspace is not None:
@@ -970,6 +1017,12 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     if args.show_config:
         shown = asdict(config)
+        shown.update(setting_sources=setting_sources, stream=args.stream, auto_skills=args.auto_skills)
+        if matching is not None:
+            shown["skill_matching"] = matching
+        if embedding_provider is not None:
+            shown.update(skill_embedding_model=embedding_model, skill_embedding_url=embedding_url,
+                         skill_threshold=_skill_threshold(args.skill_threshold, embedding_model))
         if token_budget is not None:
             shown.update(context_window=token_budget.window, reserve_output_tokens=token_budget.output,
                          input_limit=token_budget.input_limit, token_estimator=ESTIMATOR)
@@ -1070,23 +1123,17 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     skill_selector: SkillSelector | None = None
     embedding_config: RunFields | None = None
     if args.auto_skills:
-        matching = args.skill_matching or "semantic"
         try:
             on_report = report_skill_matches if args.skill_debug else None
             lexical_selector = LexicalSkillSelector(on_report=on_report)
             if matching == "lexical":
                 skill_selector = lexical_selector
             else:
-                embedding_model = args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL
+                assert embedding_provider is not None
                 use_qwen_profile = embedding_model == DEFAULT_EMBEDDING_MODEL
-                default_threshold = QWEN3_EMBEDDING_THRESHOLD if use_qwen_profile else DEFAULT_SEMANTIC_THRESHOLD
-                provider = OllamaEmbeddingProvider(
-                    model=embedding_model,
-                    base_url=args.skill_embedding_url or DEFAULT_EMBEDDING_BASE_URL,
-                )
                 semantic_selector = SemanticSkillSelector(
-                    provider=provider,
-                    threshold=default_threshold if args.skill_threshold is None else args.skill_threshold,
+                    provider=embedding_provider,
+                    threshold=_skill_threshold(args.skill_threshold, embedding_model),
                     query_prefix=QWEN3_QUERY_PREFIX if use_qwen_profile else "",
                     on_report=on_report,
                 )

@@ -1,0 +1,5 @@
+{
+  "provider": "deepseek",
+  "model": "deepseek-flash",
+  "stream": true
+}

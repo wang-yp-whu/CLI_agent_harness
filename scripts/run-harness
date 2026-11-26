@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+conda=${CONDA_EXE:-conda}
+if ! command -v "$conda" >/dev/null 2>&1; then
+    printf '%s\n' '未找到 Conda。请先安装 Conda 或设置 CONDA_EXE。' >&2
+    exit 2
+fi
+export PYTHONPATH="$root"
+exec "$conda" run --no-capture-output -n cli-agent-harness python -P -m harness "$@"

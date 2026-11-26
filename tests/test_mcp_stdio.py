@@ -332,7 +332,14 @@ class MCPStdioTests(unittest.TestCase):
         deadline = monotonic() + 2
         child_state = "running"
         while monotonic() < deadline:
-            child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+            if sys.platform == "linux":
+                try:
+                    child_state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[-1].strip().split()[0]
+                except FileNotFoundError:
+                    child_state = ""
+            else:
+                child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
+                                             capture_output=True, text=True).stdout.strip()
             if not child_state or child_state.startswith("Z"):
                 break
             sleep(0.02)

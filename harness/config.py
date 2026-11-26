@@ -76,3 +76,10 @@ def is_loopback_url(value: str | None) -> bool:
         return host is not None and ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def openai_compatible_endpoint(base_url: str, route: str) -> str:
+    parsed = urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    prefix = path if path.endswith("/v1") else f"{path}/v1"
+    return parsed._replace(path=f"{prefix}/{route}").geturl()
