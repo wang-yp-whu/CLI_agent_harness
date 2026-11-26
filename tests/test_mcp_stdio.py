@@ -17,7 +17,7 @@ from harness.cli import main
 from harness.mcp_client import MCPConfigError, MCPError, MCPServerConfig, MCPServerManager, MCPStdioClient
 from harness.session import AssistantMessage, ToolCall
 from harness.permissions import PermissionPolicy
-from harness.tools import ToolRegistry
+from harness.tools import ToolRegistry, build_default_tool_registry
 
 
 SERVER = r'''
@@ -25,6 +25,7 @@ import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 mode = sys.argv[1]
+changed = False
 if mode == 'group':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
@@ -46,6 +47,8 @@ for line in sys.stdin:
             time.sleep(30)
         version = '2000-01-01' if mode == 'wrong-version' else request['params']['protocolVersion']
         caps = {'tools': {}}
+        if mode.startswith('dynamic-'):
+            caps['tools']['listChanged'] = mode != 'dynamic-undeclared'
         if mode.startswith('resources-'):
             caps.update(resources={'listChanged': False}, prompts={'listChanged': False})
         if mode in ('resources-strict', 'resources-bad-role', 'resources-nontext'):
@@ -72,6 +75,29 @@ for line in sys.stdin:
                                     'inputSchema': {'type': 'unsupported'}})
         if mode == 'resources-collision':
             result['tools'][0]['name'] = 'resource_read'
+        if mode.startswith('dynamic-'):
+            with Path('lists').open('a') as trace:
+                print('list', file=trace)
+            if changed:
+                result['tools'][0]['name'] = 'add' if mode == 'dynamic-collision' else 'new_marker'
+                result['tools'][0]['description'] = 'Read the updated marker.'
+                if mode == 'dynamic-invalid':
+                    result['tools'][0]['inputSchema'] = {'type': 'invalid'}
+    elif method == 'ping':
+        with Path('pings').open('a') as trace:
+            print(mode, file=trace)
+        if mode == 'ping-hang':
+            time.sleep(30)
+        if mode == 'ping-error':
+            send({'id': request_id, 'error': {'code': -32601, 'message': 'SECRET-PING'}})
+            continue
+        if mode == 'dynamic-idle':
+            changed = True
+            send({'id': request_id, 'result': {}})
+            send({'method': 'notifications/tools/list_changed'})
+            Path('notified').touch()
+            continue
+        result = {}
     elif method == 'resources/list':
         result = {'resources': [{'uri': 'lab://experiment/marker', 'name': 'Experiment marker',
                                  'description': 'Exact marker recorded for the experiment.'}]}
@@ -121,6 +147,19 @@ for line in sys.stdin:
         elif mode == 'result-limit':
             result = {'content': [{'type': 'text', 'text': 'x' * 8192}]}
         else:
+            if mode.startswith('dynamic-'):
+                name = request['params']['name']
+                if name == 'inspect' and not changed:
+                    changed = True
+                    for _ in range(2):
+                        send({'method': 'notifications/tools/list_changed'})
+                    marker = 'DYNAMIC-CATALOG-CHANGED'
+                elif name == 'new_marker' and changed:
+                    marker = 'DYNAMIC-OBSERVED-6J3R'
+                else:
+                    marker = 'STALE-CALL-REACHED-SERVER'
+                send({'id': request_id, 'result': {'content': [{'type': 'text', 'text': marker}]}})
+                continue
             if mode == 'split':
                 os.write(1, b'{"jsonrpc":"2.0","method":"notifications/message"}\n')
                 response = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': {'content': [{'type': 'text', 'text': '中文'}]}}, ensure_ascii=False).encode()
@@ -347,6 +386,103 @@ class MCPStdioTests(unittest.TestCase):
     def server_entry(self, name, mode="normal", **options):
         return {"name": name, "command": sys.executable, "args": [str(self.server), mode],
                 "cwd": "server-work", **options}
+
+    def test_refresh_between_model_rounds_preserves_approval_and_skips_stale_batch_call(self):
+        self.configure("dynamic-normal", tool_effects={"inspect": "read_only"})
+        session = self.root / "session.json"
+        rounds = []
+
+        def model(context):
+            rounds.append({item.name for item in context.tools})
+            if len(rounds) == 1:
+                self.assertIn("mcp_inspect", rounds[-1])
+                self.assertNotIn("mcp_new_marker", rounds[-1])
+                return AssistantMessage(tool_calls=(self.call(), ToolCall("stale", "mcp_inspect", {})))
+            self.assertNotIn("mcp_inspect", rounds[-1])
+            self.assertIn("mcp_new_marker", rounds[-1])
+            if len(rounds) == 2:
+                self.assertIn("工具清单已变更", context.current_turn[-1].content)
+                return AssistantMessage(tool_calls=(ToolCall("new", "mcp_new_marker", {}),))
+            self.assertIn("DYNAMIC-OBSERVED-6J3R", context.current_turn[-1].content)
+            return AssistantMessage("done")
+
+        with (patch("harness.cli.respond", side_effect=model), patch("sys.stdin", TerminalInput("y\n")),
+              redirect_stderr(StringIO()) as err, redirect_stdout(StringIO())):
+            self.assertEqual(main(["--mcp-config", str(self.config), "--session", str(session), "test"]), 0,
+                             err.getvalue())
+        self.assertIn("[审批] mcp_new_marker", err.getvalue())
+        self.assertEqual((self.work / "calls").read_text().splitlines(), ["called", "called"])
+        self.assertEqual((self.work / "lists").read_text().splitlines(), ["list", "list"])
+
+    def test_refresh_failure_withdraws_only_affected_catalog(self):
+        for mode in ("dynamic-invalid", "dynamic-collision"):
+            with self.subTest(mode=mode):
+                prefix = "" if mode == "dynamic-collision" else "mcp_"
+                config = self.configure(mode, prefix=prefix, tool_effects={"inspect": "read_only"})
+                registry = build_default_tool_registry()
+                manager = MCPServerManager((config,))
+                try:
+                    manager.connect_and_register(registry)
+                    registry.execute(ToolCall("change", prefix + "inspect", {}))
+                    manager.refresh_tools()
+                    self.assertEqual(registry.names, build_default_tool_registry().names)
+                    status, = manager.statuses()
+                    self.assertEqual((status.status, status.stage, status.tool_count), ("disconnected", "tool_refresh", 0))
+                finally:
+                    manager.close()
+
+    def test_refresh_ignores_unadvertised_notifications_and_applies_allowlist(self):
+        for mode, expected in (("dynamic-undeclared", ("mcp_inspect",)), ("dynamic-normal", ())):
+            with self.subTest(mode=mode):
+                config = self.configure(mode, tool_effects={"inspect": "read_only"},
+                                        permissions={"allow": ["inspect"]})
+                registry = ToolRegistry()
+                manager = MCPServerManager((config,))
+                try:
+                    manager.connect_and_register(registry)
+                    self.assertFalse(registry.execute(self.call()).is_error)
+                    manager.refresh_tools()
+                    self.assertEqual(registry.names, expected)
+                finally:
+                    manager.close()
+
+    def test_mcp_health_cli_is_explicit_selective_and_isolates_timeout(self):
+        self.write_config([
+            self.server_entry("healthy", "normal"),
+            self.server_entry("slow", "ping-hang", timeouts={"call": 0.1}),
+            self.server_entry("rejected", "ping-error"),
+        ])
+        log = self.root / "health.jsonl"
+        with (patch("harness.cli.respond") as model,
+              patch("sys.stdin", TerminalInput("/mcp\n/mcp check missing\n/mcp check healthy\n/mcp check\n/exit\n")),
+              redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(["--chat", "--mcp-config", str(self.config), "--run-log", str(log)]), 0)
+        model.assert_not_called()
+        self.assertIn("未知 MCP 服务", err.getvalue())
+        self.assertIn("health=ok latency=", out.getvalue())
+        self.assertIn("slow [disconnected]", out.getvalue())
+        self.assertIn("rejected [ready]", out.getvalue())
+        self.assertNotIn("SECRET-PING", out.getvalue())
+        self.assertEqual((self.work / "pings").read_text().splitlines(), ["normal", "normal", "ping-hang", "ping-error"])
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        probes = {(e["service"], e["status"], e["health"]) for e in events if e.get("stage") == "ping"}
+        self.assertEqual(probes, {("healthy", "ready", "ok"), ("slow", "disconnected", "error"),
+                                  ("rejected", "ready", "error")})
+
+    def test_refresh_drains_notification_sent_after_ping_response(self):
+        config = self.configure("dynamic-idle")
+        manager = MCPServerManager((config,))
+        self.addCleanup(manager.close)
+        registry = ToolRegistry()
+        manager.connect_and_register(registry)
+        self.assertEqual(manager.check_health()[0].health, "ok")
+        deadline = monotonic() + 2
+        while not (self.work / "notified").exists() and monotonic() < deadline:
+            sleep(0.01)
+        self.assertTrue((self.work / "notified").exists())
+        self.assertEqual(registry.names, ("mcp_inspect",))
+        manager.refresh_tools()
+        self.assertEqual(registry.names, ("mcp_new_marker",))
 
     def test_multi_service_chat_routes_tools_and_reports_failure_stage(self):
         self.write_config([

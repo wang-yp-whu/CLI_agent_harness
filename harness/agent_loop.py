@@ -65,6 +65,7 @@ class AgentLoop:
     permissions: PermissionPolicy | None = None
     approve_tool: ApprovalCallback | None = None
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    before_context: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
@@ -106,6 +107,8 @@ class AgentLoop:
                 checkpoint()
             for round_number in range(1, self.max_rounds + 1):
                 stage = "context"
+                if self.before_context is not None:
+                    self.before_context()
                 definitions = tuple(
                     definition for definition in self.tools.definitions
                     if self.permissions is None or self.permissions.check(

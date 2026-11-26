@@ -19,7 +19,7 @@ from typing import Any
 
 from .permissions import PermissionAction, PermissionConfigError, PermissionPolicy
 from .session import JSONValue
-from .tools import ToolDefinition, ToolRegistry
+from .tools import ToolDefinition, ToolRegistry, ToolUnavailable
 
 
 _MINIMAL_ENV = ("PATH", "LANG", "LC_CTYPE")
@@ -31,6 +31,8 @@ _CATALOG_BYTES = 32 * 1024
 _STDOUT_BYTES = 2 * 1024 * 1024
 _STDERR_BYTES = 64 * 1024
 _CHUNK_BYTES = 4096
+_IDLE_CHUNKS = 16
+_PING_TIMEOUT = 2
 _MAX_PAGES = 8
 _MAX_TOOLS = 32
 _MAX_RESOURCES = 64
@@ -43,6 +45,10 @@ _CAPABILITY_TOOLS = {
 
 class MCPError(RuntimeError):
     """An MCP process or protocol exchange failed."""
+
+
+class _CallNotSent(MCPError, ToolUnavailable):
+    """MCP call stopped locally before sending a request."""
 
 
 class MCPConfigError(ValueError):
@@ -227,6 +233,7 @@ class MCPStdioClient:
         self._stdout_bytes = 0
         self._stderr_bytes = 0
         self._capabilities: dict[str, Any] = {}
+        self._tools_dirty = False
 
     def __enter__(self) -> MCPStdioClient:
         self.connect()
@@ -235,6 +242,11 @@ class MCPStdioClient:
     @property
     def capabilities(self) -> frozenset[str]:
         return frozenset(key for key in ("tools", "resources", "prompts") if key in self._capabilities)
+
+    @property
+    def watches_tools(self) -> bool:
+        tools = self._capabilities.get("tools")
+        return isinstance(tools, dict) and tools.get("listChanged") is True
 
     def __exit__(self, _exc_type: object, _exc: object, _traceback: object) -> None:
         self.close()
@@ -332,23 +344,37 @@ class MCPStdioClient:
             raise
 
     def _register_tools(self, registry: ToolRegistry) -> tuple[str, ...]:
+        catalog = self._build_catalog(strict_config=True)
+        registry.merge(catalog)
+        return catalog.names
+
+    def refresh_catalog(self) -> ToolRegistry | None:
+        if not self.watches_tools or self._process is None:
+            return None
+        self._poll_notifications()
+        if not self._tools_dirty:
+            return None
+        # A new notification received during discovery remains pending for the next boundary.
+        self._tools_dirty = False
+        return self._build_catalog(strict_config=False)
+
+    def _build_catalog(self, *, strict_config: bool) -> ToolRegistry:
         if self._process is None:
             raise MCPError("MCP 连接不可用，无法注册工具。")
         catalog = ToolRegistry()
         names: set[str] = set()
         if "tools" in self._capabilities:
             self._discover_tools(catalog, names)
-        if self.config.tool_effects.keys() - names:
+        if strict_config and self.config.tool_effects.keys() - names:
             raise MCPConfigError("MCP tool_effects 引用了未发现的工具，请核对原始工具名。")
         helpers = {name for capability, suffixes in _CAPABILITY_TOOLS.items()
                    if capability in self._capabilities for name in suffixes}
         if names & helpers:
             raise MCPConfigError("MCP 原生工具名与已启用的 Resources 或 Prompts 辅助工具冲突。")
-        if self.config.permissions.configured_tools - (names | helpers):
+        if strict_config and self.config.permissions.configured_tools - (names | helpers):
             raise MCPConfigError("MCP permissions 引用了未发现的工具，请核对原始工具名。")
         self._register_optional_tools(catalog)
-        registry.merge(catalog)
-        return catalog.names
+        return catalog
 
     def _discover_tools(self, catalog: ToolRegistry, names: set[str]) -> None:
         cursor: str | None = None
@@ -495,16 +521,26 @@ class MCPStdioClient:
         result = self._request(method, params, monotonic() + self.config.timeouts.call)
         if len(_json_bytes(result)) > _RESULT_BYTES:
             error = MCPError(f"MCP {method} 响应超过 8 KiB，连接已关闭。")
-            self._disconnect(method, error)
+            self.disconnect(method, error)
             raise error
         return result
 
     def call_tool(self, name: str, arguments: dict[str, JSONValue]) -> JSONValue:
+        if self._process is None:
+            raise _CallNotSent("MCP 连接不可用，不会自动重试；请重新启动 Harness。")
+        if self.watches_tools:
+            try:
+                self._poll_notifications()
+            except MCPError as exc:
+                self.disconnect("notifications", exc)
+                raise _CallNotSent(str(exc)) from exc
+        if self._tools_dirty:
+            raise _CallNotSent("MCP 工具清单已变更；请等下一次模型请求刷新后再调用。")
         result = self._bounded_read("tools/call", {"name": name, "arguments": arguments})
         content = result.get("content")
         if not isinstance(content, list) or ("isError" in result and type(result["isError"]) is not bool):
             error = MCPError("MCP 工具响应的 content 或 isError 无效，连接已关闭。")
-            self._disconnect("tools/call", error)
+            self.disconnect("tools/call", error)
             raise error
         if result.get("isError") is True:
             raise ValueError(f"MCP 工具 {name!r} 执行失败（服务返回 isError）。")
@@ -514,7 +550,41 @@ class MCPStdioClient:
                 return text
         return content
 
-    def _disconnect(self, stage: str, error: BaseException) -> None:
+    def ping(self) -> int:
+        started = monotonic()
+        self._request("ping", {}, started + min(_PING_TIMEOUT, self.config.timeouts.call))
+        return round((monotonic() - started) * 1000)
+
+    def _poll_notifications(self) -> None:
+        process = self._process
+        assert process is not None and process.stdout is not None and process.stderr is not None
+        deadline = monotonic() + 0.05
+        stage = "notifications"
+        try:
+            self._take_response(None, stage, deadline)
+            for stream in (process.stderr, process.stdout):
+                for _ in range(_IDLE_CHUNKS):
+                    try:
+                        chunk = os.read(stream.fileno(), _CHUNK_BYTES)
+                    except BlockingIOError:
+                        break
+                    self._account_output(chunk, stderr=stream is process.stderr)
+                    if stream is process.stderr:
+                        if not chunk:
+                            break
+                    elif not chunk:
+                        raise MCPError("MCP 服务关闭了 stdout。")
+                    else:
+                        self._take_response(None, stage, deadline)
+        except OSError as exc:
+            raise MCPError("读取 MCP 通知时 stdio I/O 失败。") from exc
+        except KeyboardInterrupt as exc:
+            self.disconnect(stage, exc)
+            raise
+
+    def disconnect(self, stage: str, error: BaseException) -> None:
+        if self._process is None:
+            return
         self.close()
         if self._on_disconnect is not None:
             self._on_disconnect(stage, error)
@@ -540,10 +610,10 @@ class MCPStdioClient:
             return self._exchange_io(process, outgoing, message.get("id"), deadline, stage)
         except OSError as exc:
             error = MCPError(f"MCP 阶段 {stage} 的 stdio I/O 失败，连接已关闭。")
-            self._disconnect(stage, error)
+            self.disconnect(stage, error)
             raise error from exc
         except (MCPError, KeyboardInterrupt) as exc:
-            self._disconnect(stage, exc)
+            self.disconnect(stage, exc)
             raise
 
     def _exchange_io(self, process: subprocess.Popen[bytes], outgoing: bytes, request_id: int | None,
@@ -572,9 +642,7 @@ class MCPStdioClient:
                     except BlockingIOError:
                         continue
                     if stream is process.stderr:
-                        self._stderr_bytes += len(chunk)
-                        if self._stderr_bytes > _STDERR_BYTES:
-                            raise MCPError("MCP stderr 累计超过 64 KiB，连接已关闭。")
+                        self._account_output(chunk, stderr=True)
                         if not chunk:
                             selector.unregister(stream)
                     elif not chunk:
@@ -584,16 +652,24 @@ class MCPStdioClient:
                                 return answer
                         raise MCPError(f"MCP 服务在 {stage} 阶段关闭了 stdout。")
                     else:
-                        self._stdout_bytes += len(chunk)
-                        if self._stdout_bytes > _STDOUT_BYTES:
-                            raise MCPError("MCP stdout 累计超过 2 MiB，连接已关闭。")
-                        self._stdout.extend(chunk)
-                        first_newline = self._stdout.find(b"\n")
-                        if (first_newline + 1 if first_newline >= 0 else len(self._stdout) + 1) > _FRAME_BYTES:
-                            raise MCPError("MCP stdout 单帧超过 64 KiB，连接已关闭。")
+                        self._account_output(chunk, stderr=False)
         raise MCPError(f"MCP 阶段 {stage} 超时，连接已关闭，不会自动重试。")
 
-    def _take_response(self, request_id: int, stage: str, deadline: float) -> dict[str, Any] | None:
+    def _account_output(self, chunk: bytes, *, stderr: bool) -> None:
+        if stderr:
+            self._stderr_bytes += len(chunk)
+            if self._stderr_bytes > _STDERR_BYTES:
+                raise MCPError("MCP stderr 累计超过 64 KiB，连接已关闭。")
+        else:
+            self._stdout_bytes += len(chunk)
+            if self._stdout_bytes > _STDOUT_BYTES:
+                raise MCPError("MCP stdout 累计超过 2 MiB，连接已关闭。")
+            self._stdout.extend(chunk)
+            end = self._stdout.find(b"\n")
+            if (end + 1 if end >= 0 else len(self._stdout) + 1) > _FRAME_BYTES:
+                raise MCPError("MCP stdout 单帧超过 64 KiB，连接已关闭。")
+
+    def _take_response(self, request_id: int | None, stage: str, deadline: float) -> dict[str, Any] | None:
         while monotonic() < deadline:
             end = self._stdout.find(b"\n")
             if (end + 1 if end >= 0 else len(self._stdout) + 1) > _FRAME_BYTES:
@@ -610,6 +686,8 @@ class MCPStdioClient:
             if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
                 raise MCPError("MCP 服务返回了无效 JSON-RPC 消息，连接已关闭。")
             if "id" not in reply and isinstance(reply.get("method"), str) and not {"result", "error"} & reply.keys():
+                if reply["method"] == "notifications/tools/list_changed" and self.watches_tools:
+                    self._tools_dirty = True
                 continue  # Notifications do not extend the request deadline or output budget.
             if type(reply.get("id")) is not int or reply["id"] != request_id or "method" in reply:
                 raise MCPError("MCP 响应 ID 不匹配，或服务发起了未支持的反向请求。")
@@ -626,6 +704,8 @@ class MCPStdioClient:
             if not isinstance(result, dict):
                 raise MCPError(f"MCP 阶段 {stage} 缺少 result object。")
             return result
+        if request_id is None:
+            raise MCPError("MCP 通知处理超过单次时限。")
         raise MCPError(f"MCP 阶段 {stage} 超时，连接已关闭，不会自动重试。")
 
 
@@ -640,6 +720,8 @@ class MCPServiceStatus:
     error: str | None = None
     error_type: str | None = None
     restart_count: int = 0
+    health: str | None = None
+    latency_ms: int | None = None
 
 
 class MCPServerManager:
@@ -649,6 +731,10 @@ class MCPServerManager:
         self._configs = configs
         self._warn = warn
         self._resources = ExitStack()
+        self._clients: dict[str, MCPStdioClient] = {}
+        self._published: dict[str, tuple[str, ...]] = {}
+        self._registry: ToolRegistry | None = None
+        self._on_status: Callable[[MCPServiceStatus], None] | None = None
         self._statuses: dict[str, MCPServiceStatus] = {
             config.name: MCPServiceStatus(config.name, config.prefix, "configured") for config in configs
         }
@@ -663,6 +749,8 @@ class MCPServerManager:
         *,
         on_status: Callable[[MCPServiceStatus], None] | None = None,
     ) -> tuple[str, ...]:
+        self._registry = registry
+        self._on_status = on_status
         registered: list[str] = []
         ready = False
         for config in self._configs:
@@ -688,6 +776,8 @@ class MCPServerManager:
                     self._warn(f"服务 {config.name} 加载失败：{error}")
                 continue
             ready = True
+            self._clients[config.name] = client
+            self._published[config.name] = names
             registered.extend(names)
             self._set_status(replace(status, status="ready", tool_count=len(names),
                                      capabilities=tuple(sorted(client.capabilities)), stage=None), on_status)
@@ -698,6 +788,57 @@ class MCPServerManager:
     def statuses(self) -> tuple[MCPServiceStatus, ...]:
         return tuple(self._statuses.values())
 
+    def refresh_tools(self) -> None:
+        registry = self._registry
+        if registry is None:
+            return
+        for name, client in self._clients.items():
+            status = self._statuses[name]
+            if status.status != "ready":
+                continue
+            try:
+                catalog = client.refresh_catalog()
+                if catalog is None:
+                    continue
+                registry.replace_catalog(self._published[name], catalog)
+            except (MCPError, ValueError) as exc:
+                # A rejected catalog may have removed or redefined previously exposed names.
+                registry.replace_catalog(self._published[name], ToolRegistry())
+                self._published[name] = ()
+                client.disconnect("tool_refresh", exc)
+                current = self._statuses[name]
+                self._set_status(replace(current, tool_count=0), self._on_status)
+                if self._warn is not None:
+                    self._warn(f"服务 {name} 刷新失败，已撤下其工具：{exc}")
+                continue
+            self._published[name] = catalog.names
+            self._set_status(replace(status, tool_count=len(catalog.names), stage="tool_refresh"), self._on_status)
+            if self._warn is not None:
+                self._warn(f"服务 {name} 已刷新工具清单（{len(catalog.names)} 个工具）。")
+
+    def check_health(self, name: str | None = None) -> tuple[MCPServiceStatus, ...]:
+        if name is not None and name not in self._statuses:
+            raise ValueError("未知 MCP 服务，请用 /mcp 查看服务名。")
+        checked: list[MCPServiceStatus] = []
+        for service in ((name,) if name is not None else self._statuses):
+            status = self._statuses[service]
+            if status.status == "ready":
+                try:
+                    elapsed = self._clients[service].ping()
+                except _RemoteError as exc:
+                    status = replace(status, stage="ping", health="error", latency_ms=None,
+                                     error=str(exc), error_type=type(exc).__name__)
+                except MCPError:
+                    # Transport failures are already reported by the disconnect callback.
+                    checked.append(self._statuses[service])
+                    continue
+                else:
+                    status = replace(status, stage="ping", health="ok", latency_ms=elapsed,
+                                     error=None, error_type=None)
+                self._set_status(status, self._on_status)
+            checked.append(status)
+        return tuple(checked)
+
     def close(self) -> None:
         self._resources.close()
 
@@ -707,7 +848,8 @@ class MCPServerManager:
         if status.status == "ready":
             self._set_status(replace(status, status="disconnected", stage=stage,
                                      error=str(exc) or "MCP 请求已取消。",
-                                     error_type=type(exc).__name__), callback)
+                                     error_type=type(exc).__name__, health="error" if stage == "ping" else None,
+                                     latency_ms=None), callback)
 
     def _set_status(
         self,

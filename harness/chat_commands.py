@@ -1,4 +1,4 @@
-"""Read-only inspection commands available inside an interactive chat."""
+"""Inspection and service diagnostics available inside an interactive chat."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ class ChatInspection:
     explicit_skills: tuple[str, ...]
     skill_matching: str | None
     mcp_statuses: Callable[[], tuple[MCPServiceStatus, ...]] | None = None
+    mcp_check: Callable[[str | None], tuple[MCPServiceStatus, ...]] | None = None
     active_skills: tuple[str, ...] = ()
     latest_context: RunFields | None = None
     latest_budget: BudgetReport | None = None
@@ -57,7 +58,7 @@ _COMMAND_HELP = {
     "/diff": "查看最近一次成功写入的文件差异摘要。",
     "/history": "显示当前会话最近几轮的消息摘要。",
     "/checkpoint": "显示当前任务检查点、工具状态和下一步建议。",
-    "/mcp": "显示每个 MCP 服务的名称、状态、工具数量和错误摘要。",
+    "/mcp": "显示 MCP 服务状态；`/mcp check [服务名]` 发送健康探测。",
     "/exit": "结束交互会话（也可使用 `/quit` 或 Ctrl+D）。",
     "/quit": "结束交互会话（也可使用 `/exit` 或 Ctrl+D）。",
 }
@@ -115,7 +116,7 @@ def _inline(text: str, limit: int = 240) -> str:
 
 def _help(args: list[str], *, out: TextIO, err: TextIO) -> None:
     if not args:
-        print("可用交互命令（均为只读，/exit 和 /quit 除外）：", file=out)
+        print("可用交互命令（不调用模型）：", file=out)
         for command in ("/help", "/status", "/context", "/tools", "/skills", "/diff",
                         "/history", "/checkpoint", "/mcp", "/exit"):
             print(f"  {command:<12} {_COMMAND_HELP[command]}", file=out)
@@ -295,17 +296,27 @@ def _history(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO
 
 
 def _mcp(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
-    if not _expects_no_args("/mcp", args, err=err):
+    if args and (args[0].casefold() != "check" or (len(args) == 2 and len(args[1].split()) != 1)):
+        print("用法：/mcp [check [服务名]]", file=err)
         return
-    services = state.mcp_statuses() if state.mcp_statuses is not None else ()
+    if args:
+        try:
+            services = state.mcp_check(args[1] if len(args) == 2 else None) if state.mcp_check is not None else ()
+        except ValueError as exc:
+            print(str(exc), file=err)
+            return
+    else:
+        services = state.mcp_statuses() if state.mcp_statuses is not None else ()
     if not services:
         print("当前没有启用 MCP 服务。", file=out)
         return
     print(f"MCP 服务（{len(services)} 个）：", file=out)
     for service in services:
+        health = f" health={service.health}" if service.health is not None else ""
+        latency = f" latency={service.latency_ms}ms" if service.latency_ms is not None else ""
         print(f"  - {service.name} [{service.status}] prefix={service.prefix} "
               f"tools={service.tool_count} capabilities={','.join(service.capabilities)} "
-              f"restarts={service.restart_count}", file=out)
+              f"restarts={service.restart_count}{health}{latency}", file=out)
         if service.error is not None:
             print(f"    {service.stage}: {_inline(service.error)}", file=out)
 

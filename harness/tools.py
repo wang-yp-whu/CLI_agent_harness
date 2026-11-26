@@ -12,6 +12,10 @@ ToolHandler = Callable[[dict[str, JSONValue]], JSONValue]
 _JSON_TYPES = {"null", "boolean", "integer", "number", "string", "object", "array"}
 
 
+class ToolUnavailable(ValueError):
+    """A handler declined the call before attempting its operation."""
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
@@ -86,9 +90,17 @@ class ToolRegistry:
 
     def merge(self, discovered: "ToolRegistry") -> None:
         """Publish a validated catalog as a unit after checking for collisions."""
-        if self._tools.keys() & discovered._tools.keys():
+        self.replace_catalog((), discovered)
+
+    def replace_catalog(self, previous: tuple[str, ...], discovered: "ToolRegistry") -> None:
+        """Replace only the caller's published names, leaving other tools intact."""
+        owned = set(previous)
+        if (self._tools.keys() - owned) & discovered._tools.keys():
             raise ValueError("工具清单与已注册的工具名称冲突。")
-        self._tools.update(discovered._tools)
+        if not owned:
+            self._tools.update(discovered._tools)
+            return
+        self._tools = {name: tool for name, tool in self._tools.items() if name not in owned} | discovered._tools
 
     def execute(self, call: ToolCall, *, approve: ApprovalCallback | None = None) -> ToolResultMessage:
         return self.dispatch(call, approve=approve).result
@@ -133,6 +145,8 @@ class ToolRegistry:
                 result = tool.handler(call.arguments)
             self._ensure_json_value(result, path="工具结果")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        except ToolUnavailable as exc:
+            return self._failure(call, exc, "unavailable")
         except Exception as exc:  # Keep tool failures inside the structured tool-result channel.
             return self._failure(call, exc, "execution_failed", effect=tool.effect)
 
