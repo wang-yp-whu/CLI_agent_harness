@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -38,7 +38,7 @@ from .permissions import ApprovalCallback, PermissionConfigError, PermissionPoli
 from .project_rules import ProjectRulesError, load_project_rules
 from .python_tool import register_python_tool
 from .retrieval import retrieve_references
-from .run_log import JsonlRunLog, RunLogError, open_run_log
+from .run_log import JsonlRunLog, RunLogError, describe_context, open_run_log, replay_run_log
 from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 from .session_persistence import SessionPersistenceError, load_session, lock_session, save_session
 from .skills import Skill, SkillCatalog, SkillError
@@ -183,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="将运行元数据写入 JSONL；工作区模式下，相对路径位于 logs 目录。",
     )
+    parser.add_argument("--replay", metavar="PATH", help="只读回放运行日志；输出 JSONL。")
     parser.add_argument(
         "--hooks-config",
         metavar="PATH",
@@ -465,7 +466,20 @@ def reply_to_user(
         hooks.emit(HookEvent.USER_INPUT)
     if prompt is not None:
         session.append(UserMessage(prompt))
-    references = (task_state(session).reference(),) if prompt is None else ()
+    log_event = (
+        run_log.for_turn(
+            session_id=session.id, turn_id=sum(isinstance(message, UserMessage) for message in session.messages),
+            provider=provider, strategy=strategy.name,
+        ) if run_log else None
+    )
+    recovery = task_state(session) if prompt is None else None
+    references = (recovery.reference(),) if recovery is not None else ()
+    if log_event is not None and recovery is not None:
+        log_event("recovery", {
+            "action": "continue_from_checkpoint", "status": recovery.status,
+            "completed_tools": len(recovery.completed), "verified_tools": len(recovery.verified),
+            "last_checkpoint": recovery.last_checkpoint,
+        })
     if retrieve is not None:
         query = prompt if prompt is not None else next(
             message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
@@ -511,12 +525,15 @@ def reply_to_user(
         round_number = current_round
         if show_context:
             print(json.dumps(context, ensure_ascii=False, default=context_json_fields), file=sys.stderr)
+        if log_event is not None:
+            log_event("context", {
+                "round": current_round, **describe_context(context, session.messages),
+                "skills": [skill.name for skill in active_skills],
+            })
 
     def save_checkpoint(current: Session) -> None:
         if session_path is not None:
             save_session(current, session_path)
-
-    log_event = run_log.for_turn(provider=provider, strategy=strategy.name) if run_log else None
 
     if token_budget is not None:
         def report_budget(stats: BudgetReport) -> None:
@@ -717,6 +734,23 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, resources: ExitStack) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.replay is not None:
+        defaults = vars(parser.parse_args([]))
+        if any(value != defaults[name] for name, value in vars(args).items() if name not in {"replay", "workspace"}):
+            parser.error("--replay 只能额外指定 --workspace。")
+        try:
+            path = args.replay
+            if args.workspace is not None:
+                path = Workspace.open(args.workspace).resolve_run_log_path(path)
+            replay_run_log(path, write=print, warn=lambda message: print(f"[回放] {message}", file=sys.stderr))
+            return 0
+        except KeyboardInterrupt:
+            print("\n已取消。", file=sys.stderr)
+            return 130
+        except (RunLogError, WorkspaceError) as exc:
+            print(f"运行日志回放失败：{exc}", file=sys.stderr)
+            return 2
 
     if args.task_status:
         allowed = {"task_status", "session", "workspace"}
@@ -998,7 +1032,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     def report_skill_matches(report: SkillMatchReport) -> None:
         print("[Skill debug] " + json.dumps(asdict(report), ensure_ascii=False), file=sys.stderr, flush=True)
 
+    run_log: JsonlRunLog | None = None
     skill_selector: SkillSelector | None = None
+    embedding_config: RunFields | None = None
     if args.auto_skills:
         matching = args.skill_matching or "semantic"
         try:
@@ -1020,15 +1056,21 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                     query_prefix=QWEN3_QUERY_PREFIX if use_qwen_profile else "",
                     on_report=on_report,
                 )
+                embedding_config = {
+                    "model": embedding_model, "threshold": semantic_selector.threshold,
+                    "query_profile": "qwen" if use_qwen_profile else "plain", "endpoint": "loopback",
+                }
                 if matching == "hybrid":
+                    def log_skill_fallback(exc: EmbeddingError) -> None:
+                        print(f"[Skill] 本地语义匹配失败，显式回退到词法匹配：{exc}", file=sys.stderr, flush=True)
+                        if run_log is not None:
+                            run_log.session_event(session.id, "skill_fallback", status="lexical",
+                                                  error_type=type(exc).__name__)
+
                     skill_selector = HybridSkillSelector(
                         semantic=semantic_selector,
                         lexical=lexical_selector,
-                        on_fallback=lambda exc: print(
-                            f"[Skill] 本地语义匹配失败，显式回退到词法匹配：{exc}",
-                            file=sys.stderr,
-                            flush=True,
-                        ),
+                        on_fallback=log_skill_fallback,
                     )
                 else:
                     skill_selector = semantic_selector
@@ -1092,6 +1134,24 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             session_path = str(target)
             resources.enter_context(lock_session(session_path))
         session = load_session(session_path) if session_path is not None else Session()
+        if run_log_path is not None:
+            if workspace_relative_log:
+                try:
+                    Path(run_log_path).parent.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise RunLogError(f"无法创建工作区日志目录（{exc}）。") from exc
+            run_log = resources.enter_context(open_run_log(
+                run_log_path, session_path=session_path, warn=lambda message: print(message, file=sys.stderr),
+            ))
+            run_log.session_event(
+                session.id, "runtime_config", provider=config.provider, model=config.model or "fake",
+                endpoint="offline" if config.base_url is None else
+                "loopback" if is_loopback_url(config.base_url) else "remote",
+                stream=args.stream, context_strategy=config.context_strategy, summary_model=args.summary_model,
+                context_window=args.context_window, reserved_output=token_budget.output if token_budget else None,
+                skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
+                embedding=embedding_config,
+            )
         if resolving:
             calls = pending_tools(session)
             if args.pending_tools:
@@ -1120,7 +1180,12 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             if not args.resume and resumable:
                 raise CheckpointError("最近一轮尚未完成。请用 --session PATH --resume 继续，或指定新会话文件。")
     except CheckpointError as exc:
+        if run_log is not None:
+            run_log.session_event(session.id, "checkpoint_error", stage="resume_check", error_type=type(exc).__name__)
         print(f"检查点错误：{exc}", file=sys.stderr)
+        return 2
+    except RunLogError as exc:
+        print(f"运行日志错误：{exc}", file=sys.stderr)
         return 2
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"会话加载失败：{exc}", file=sys.stderr)
@@ -1189,18 +1254,30 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         model = respond
 
     if mcp_config is not None:
+        mcp_stage = "config"
         try:
+            if run_log is not None:
+                run_log.session_event(session.id, "mcp_status", status="connecting")
             mcp_client = MCPStdioClient(
                 MCPServerConfig.load(mcp_config), warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
             )
             resources.callback(mcp_client.close)
+            mcp_stage = "connect"
             mcp_client.connect()
+            mcp_stage = "register_tools"
             registered = mcp_client.register_tools(registry)
+            if run_log is not None:
+                run_log.session_event(session.id, "mcp_status", status="ready", tool_count=len(registered))
             print(f"[MCP] 已加载 {len(registered)} 个工具：{', '.join(registered) or '无'}", file=sys.stderr)
         except KeyboardInterrupt:
+            if run_log is not None:
+                run_log.session_event(session.id, "mcp_status", status="cancelled", stage=mcp_stage)
             print("\n已取消。", file=sys.stderr)
             return 130
         except (MCPError, OSError, ValueError) as exc:
+            if run_log is not None:
+                run_log.session_event(session.id, "mcp_status", status="error", stage=mcp_stage,
+                                      error_type=type(exc).__name__)
             print(f"MCP 加载失败：{exc}", file=sys.stderr)
             return 2
 
@@ -1229,78 +1306,64 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
 
     end_reason = None
     try:
-        if workspace_relative_log and run_log_path is not None:
-            try:
-                Path(run_log_path).parent.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                raise RunLogError(f"无法创建工作区日志目录（{exc}）。") from exc
-        log_context = (
-            open_run_log(
-                run_log_path,
+        end_reason = "error"
+        if args.chat:
+            code = chat(
+                session,
+                strategy=strategy,
+                show_context=args.show_context,
+                tools=registry,
+                max_rounds=config.max_rounds,
+                model=model,
+                turn_usage=turn_usage,
+                provider=config.provider,
+                run_log=run_log,
+                stream=args.stream,
                 session_path=session_path,
-                warn=lambda message: print(message, file=sys.stderr),
+                hooks=hooks,
+                permissions=permissions,
+                approve_tool=approve_tool,
+                skill_catalog=skill_catalog,
+                skill_names=skill_names,
+                auto_skills=args.auto_skills,
+                skill_selector=skill_selector,
+                system_prompt=system_prompt,
+                retrieve=retrieve,
+                token_budget=token_budget,
             )
-            if run_log_path is not None else nullcontext()
-        )
-        with log_context as run_log:
-            end_reason = "error"
-            if args.chat:
-                code = chat(
-                    session,
-                    strategy=strategy,
-                    show_context=args.show_context,
-                    tools=registry,
-                    max_rounds=config.max_rounds,
-                    model=model,
-                    turn_usage=turn_usage,
-                    provider=config.provider,
-                    run_log=run_log,
-                    stream=args.stream,
-                    session_path=session_path,
-                    hooks=hooks,
-                    permissions=permissions,
-                    approve_tool=approve_tool,
-                    skill_catalog=skill_catalog,
-                    skill_names=skill_names,
-                    auto_skills=args.auto_skills,
-                    skill_selector=skill_selector,
-                    system_prompt=system_prompt,
-                    retrieve=retrieve,
-                    token_budget=token_budget,
-                )
-                end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
-                return code
-            prompt = None if args.resume else read_prompt(args.prompt)
-            if prompt == "":
-                print("错误：输入不能为空。", file=sys.stderr)
-                end_reason = "empty_input"
-                return 2
-            with turn_usage.report():
-                result = reply_to_user(
-                    session,
-                    prompt,
-                    strategy=strategy,
-                    show_context=args.show_context,
-                    tools=registry,
-                    max_rounds=config.max_rounds,
-                    model=model,
-                    provider=config.provider,
-                    run_log=run_log,
-                    stream=args.stream,
-                    hooks=hooks,
-                    permissions=permissions,
-                    approve_tool=approve_tool,
-                    skill_catalog=skill_catalog,
-                    skill_names=skill_names,
-                    auto_skills=args.auto_skills,
-                    skill_selector=skill_selector,
-                    system_prompt=system_prompt,
-                    session_path=session_path,
-                    retrieve=retrieve,
-                    token_budget=token_budget,
-                )
-            end_reason = result.stop_reason
-            return 0 if result.completed else 1
+            end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
+            return code
+        prompt = None if args.resume else read_prompt(args.prompt)
+        if prompt == "":
+            print("错误：输入不能为空。", file=sys.stderr)
+            end_reason = "empty_input"
+            return 2
+        with turn_usage.report():
+            result = reply_to_user(
+                session,
+                prompt,
+                strategy=strategy,
+                show_context=args.show_context,
+                tools=registry,
+                max_rounds=config.max_rounds,
+                model=model,
+                provider=config.provider,
+                run_log=run_log,
+                stream=args.stream,
+                hooks=hooks,
+                permissions=permissions,
+                approve_tool=approve_tool,
+                skill_catalog=skill_catalog,
+                skill_names=skill_names,
+                auto_skills=args.auto_skills,
+                skill_selector=skill_selector,
+                system_prompt=system_prompt,
+                session_path=session_path,
+                retrieve=retrieve,
+                token_budget=token_budget,
+            )
+        end_reason = result.stop_reason
+        return 0 if result.completed else 1
     except KeyboardInterrupt:
         if end_reason is not None:
             end_reason = "cancelled"
@@ -1309,10 +1372,9 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     except CheckpointError as exc:
         print(f"检查点错误：{exc}", file=sys.stderr)
         return 2
-    except RunLogError as exc:
-        print(f"运行日志错误：{exc}", file=sys.stderr)
-        return 2
     except EmbeddingError as exc:
+        if run_log is not None:
+            run_log.session_event(session.id, "run_setup_error", stage="skill_matching", error_type=type(exc).__name__)
         model_name = args.skill_embedding_model or DEFAULT_EMBEDDING_MODEL
         print(
             f"技能语义匹配失败：{exc}。请检查本地 Ollama 服务并自行安装模型（如 ollama pull {model_name}）；"
@@ -1322,6 +1384,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         )
         return 1
     except (ContextBudgetError, TokenBudgetError, HistorySummaryError, MemoryReadError) as exc:
+        if run_log is not None and isinstance(exc, MemoryReadError):
+            run_log.session_event(session.id, "run_setup_error", stage="retrieval", error_type=type(exc).__name__)
         print(f"上下文组装失败：{exc}", file=sys.stderr)
         return 1
     except ModelAdapterError as exc:

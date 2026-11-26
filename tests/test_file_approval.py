@@ -131,10 +131,15 @@ class FileApprovalTests(unittest.TestCase):
         self.assertEqual(self.target.stat().st_mode & 0o777, 0o640)
         self.assertIn("-before\\r\n+after\\r\n", self.stderr.getvalue())
         records = log.read_text()
-        summary = next(row for line in records.splitlines() if (row := json.loads(line))["event"] == "tool_end")
+        rows = [json.loads(line) for line in records.splitlines()]
+        summary = next(row for row in rows if row["event"] == "tool_end")
+        approval = next(row for row in rows if row["event"] == "tool_approval")
         self.assertEqual((summary["added_lines"], summary["removed_lines"], summary["preview_truncated"]), (1, 1, False))
+        self.assertEqual(approval["tool_call_id"], summary["tool_call_id"])
+        self.assertEqual((approval["decision"], approval["decision_source"]), ("approved", "tool_definition"))
+        self.assertNotEqual(summary["file_before"], summary["file_after"])
         self.assertNotIn("note.txt", records)
-        self.assertNotIn("before", records)
+        self.assertNotIn('"before"', records)
 
     def test_new_parent_directory_is_not_used_after_approval(self):
         moved = self.workspace / "moved"

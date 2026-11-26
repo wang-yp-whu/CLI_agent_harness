@@ -25,7 +25,7 @@ class PreparedTool:
 
     preview: str
     apply: Callable[[], JSONValue]
-    log_fields: dict[str, int | bool]
+    log_fields: dict[str, str | int | bool | None]
 
 
 PrepareTool = Callable[[dict[str, JSONValue]], PreparedTool]
@@ -45,7 +45,7 @@ class RegisteredTool:
 class ToolExecution:
     result: ToolResultMessage
     status: str
-    log_fields: dict[str, str | int | bool] | None = None
+    log_fields: dict[str, str | int | bool | None] | None = None
 
 
 class ToolRegistry:
@@ -89,6 +89,7 @@ class ToolRegistry:
 
     def dispatch(
         self, call: ToolCall, *, approve: ApprovalCallback | None = None, require_approval: bool = False,
+        on_approval: Callable[[str], None] | None = None,
     ) -> ToolExecution:
         tool = self._tools.get(call.name)
         if tool is None:
@@ -106,7 +107,15 @@ class ToolRegistry:
 
         if tool.requires_approval or require_approval:
             preview = prepared.preview if prepared is not None else None
-            if approve is None or not approve(call, preview):
+            try:
+                approved = approve is not None and approve(call, preview)
+            except KeyboardInterrupt:
+                if on_approval is not None:
+                    on_approval("cancelled")
+                raise
+            if on_approval is not None:
+                on_approval("approved" if approved else "unavailable" if approve is None else "rejected")
+            if not approved:
                 content, _ = denied_tool_result(call, "审批未通过：用户未批准。")
                 return ToolExecution(self._error(call, content, "approval_denied"), "approval_denied")
 

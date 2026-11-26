@@ -321,7 +321,12 @@ class WorkspaceFiles:
             operation = {"created": True} if original is None else {"replacements": 1}
             return {**location, **operation, "bytes": len(content), "diff_summary": summary}
 
-        return PreparedTool(preview, apply, summary)
+        return PreparedTool(preview, apply, {
+            **summary,
+            "file_path": location["absolute_path"],
+            "file_before": original_digest.hex() if original_digest is not None else None,
+            "file_after": sha256(content).hexdigest(),
+        })
 
 
 def _terminal_text(text: str) -> str:

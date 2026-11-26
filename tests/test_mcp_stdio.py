@@ -268,11 +268,15 @@ class MCPStdioTests(unittest.TestCase):
         self.assertIn("[审批] mcp_inspect", err.getvalue())
         self.assertIn("done", out.getvalue())
         events = [json.loads(line) for line in log.read_text().splitlines()]
+        service = [item for item in events if item["event"] == "mcp_status"]
+        self.assertEqual([item["status"] for item in service], ["connecting", "ready"])
+        self.assertEqual(service[-1]["tool_count"], 1)
         event = next(item for item in events if item["event"] == "tool_end")
         self.assertEqual((event["tool"], event["status"], event["is_error"]), ("mcp_inspect", "error", True))
 
     def test_cli_permissions_can_deny_locally_classified_read_only_tool(self):
         self.configure(tool_effects={"inspect": "read_only"})
+        log = self.root / "denied.jsonl"
         policy = self.root / "permissions.json"
         policy.write_text(json.dumps({"deny": ["mcp_inspect"]}), encoding="utf-8")
 
@@ -285,8 +289,13 @@ class MCPStdioTests(unittest.TestCase):
             return AssistantMessage("done")
 
         with patch("harness.cli.respond", side_effect=model), redirect_stderr(StringIO()), redirect_stdout(StringIO()):
-            self.assertEqual(main(["--mcp-config", str(self.config), "--permissions-config", str(policy), "test"]), 0)
+            self.assertEqual(main(["--mcp-config", str(self.config), "--permissions-config", str(policy),
+                                   "--run-log", str(log), "test"]), 0)
         self.assertFalse((self.work / "calls").exists())
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        outcome = next(item for item in events if item["event"] == "tool_end")
+        self.assertEqual((outcome["tool"], outcome["status"], outcome["permission_reason"]),
+                         ("mcp_inspect", "denied", "deny_list"))
 
     def test_cli_handshake_timeout_stops_before_model_call(self):
         self.configure("init-hang", timeouts={"initialize": 0.3, "shutdown": 0.25})

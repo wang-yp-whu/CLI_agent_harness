@@ -10,14 +10,14 @@ from typing import Literal
 from .context import DEFAULT_SYSTEM_PROMPT, ContextStrategy, ModelContext
 from .hooks import HookEvent, Hooks
 from .permissions import ApprovalCallback, PermissionAction, PermissionPolicy, denied_tool_result
-from .session import AssistantMessage, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
+from .session import AssistantMessage, JSONValue, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 from .task_state import CheckpointError, pending_tools, settled_effectful_calls
 from .tools import ToolRegistry
 
 
 Model = Callable[[ModelContext], AssistantMessage]
 ContextObserver = Callable[[ModelContext, int], None]
-RunFields = dict[str, str | int | bool | None]
+RunFields = dict[str, JSONValue]
 RunObserver = Callable[[str, RunFields], None]
 CheckpointWriter = Callable[[Session], None]
 StopReason = Literal["final_answer", "max_rounds"]
@@ -91,18 +91,21 @@ class AgentLoop:
             if on_checkpoint is not None:
                 on_checkpoint(session)
 
-        def emit(event: str, **fields: str | int | bool | None) -> None:
+        def emit(event: str, **fields: JSONValue) -> None:
             if on_event is not None:
                 on_event(event, fields)
 
         model_calls = tool_calls = 0
         stop_reason = "error"
+        stage = "checkpoint"
+        round_number = 0
         started = perf_counter()
         emit("run_start", max_rounds=self.max_rounds, resumed=resume)
         try:
             if not resume:
                 checkpoint()
             for round_number in range(1, self.max_rounds + 1):
+                stage = "context"
                 definitions = tuple(
                     definition for definition in self.tools.definitions
                     if self.permissions is None or self.permissions.check(
@@ -116,14 +119,17 @@ class AgentLoop:
                     on_context(context, round_number)
 
                 model_calls += 1
+                stage = "model"
                 stop_reason = "model_error"
-                with _observe_call(on_event, "model", {"round": round_number}):
+                with _observe_call(on_event, "model", {"round": round_number}) as outcome:
                     reply = self.model(context)
                     if not isinstance(reply, AssistantMessage):
                         raise TypeError("模型必须返回 AssistantMessage。")
                     if len({call.id for call in reply.tool_calls}) != len(reply.tool_calls):
                         raise CheckpointError("模型回复包含重复的工具调用 ID，未执行本批工具。")
+                    outcome.update(reply_chars=len(reply.content), requested_tools=len(reply.tool_calls))
                 stop_reason = "error"
+                stage = "checkpoint"
                 session.append(reply)
                 checkpoint()
 
@@ -132,34 +138,42 @@ class AgentLoop:
                     return AgentRunResult("final_answer", model_calls, tool_calls, reply)
 
                 # Unknown names originate from the model and may contain arbitrary text.
-                registered_names = {tool.name for tool in definitions}
+                registered_names = set(self.tools.names)
+                visible_names = {tool.name for tool in definitions}
                 for call in reply.tool_calls:
+                    stage = "tool"
                     tool_calls += 1
                     tool_name = call.name if call.name in registered_names else None
+                    hook_name = call.name if call.name in visible_names else None
                     fields: RunFields = {
                         "round": round_number,
                         "index": tool_calls,
                         "tool": tool_name,
+                        "tool_call_id": call.id,
                     }
                     with _observe_call(on_event, "tool", fields) as outcome:
                         status = "error"
                         try:
                             if resume and _call_key(call) in settled:
                                 status = "duplicate_skipped"
+                                outcome["decision_source"] = "checkpoint"
                                 tool_result = ToolResultMessage(
                                     call.id, "恢复时跳过与检查点完全相同的操作，请参考已保存的结果。", True,
                                     ToolReceipt("runtime", status, "none"),
                                 )
-                            elif self.hooks is not None and not self.hooks.before_tool(tool_name):
+                            elif self.hooks is not None and not self.hooks.before_tool(hook_name):
                                 tool_result = ToolResultMessage(
                                     tool_call_id=call.id,
-                                    content=f"工具 {tool_name} 已被 Hook 拦截。",
+                                    content=f"工具 {hook_name} 已被 Hook 拦截。",
                                     is_error=True,
                                     receipt=ToolReceipt("runtime", "blocked", "none"),
                                 )
                                 status = "blocked"
+                                outcome["decision_source"] = "hook"
                             else:
                                 permission = self.permissions.check(call) if self.permissions else None
+                                if permission is not None and permission.reason_code is not None:
+                                    outcome["permission_reason"] = permission.reason_code
                                 if permission is not None and permission.action is PermissionAction.DENY:
                                     content, is_error = denied_tool_result(call, permission.reason or "权限策略拒绝。")
                                     tool_result = ToolResultMessage(
@@ -167,10 +181,24 @@ class AgentLoop:
                                         receipt=ToolReceipt("runtime", "denied", "none"),
                                     )
                                     status = "denied"
+                                    outcome["decision_source"] = "permission_policy"
+                                    outcome["permission"] = "deny"
                                 else:
+                                    require_approval = permission is not None and permission.action is PermissionAction.APPROVE
+                                    outcome["permission"] = permission.action.value if permission else "default"
+                                    outcome["decision_source"] = (
+                                        "permission_policy" if require_approval else "tool_definition"
+                                        if self.tools.requires_approval(call.name) else "dispatch"
+                                    )
+
+                                    def observe_approval(decision: str) -> None:
+                                        emit("tool_approval", **fields, decision=decision,
+                                             decision_source=outcome["decision_source"])
+
                                     execution = self.tools.dispatch(
                                         call, approve=self.approve_tool,
-                                        require_approval=permission is not None and permission.action is PermissionAction.APPROVE,
+                                        require_approval=require_approval,
+                                        on_approval=observe_approval if on_event is not None else None,
                                     )
                                     tool_result, status = execution.result, execution.status
                                     if execution.log_fields is not None:
@@ -178,11 +206,16 @@ class AgentLoop:
                                     receipt = tool_result.receipt
                                     if (on_checkpoint is not None and receipt is not None and receipt.status == "error"
                                             and receipt.effect in {"workspace_write", "external", "unknown"}):
-                                        outcome.update(is_error=True, status=status)
+                                        outcome.update(is_error=True, status=status, effect=receipt.effect,
+                                                       result_chars=len(tool_result.content))
                                         raise CheckpointError(
                                             f"工具 {tool_name} 执行报错，副作用可能已发生。请用 --pending-tools 查看并人工核对。"
                                         )
-                            outcome.update(is_error=tool_result.is_error, status=status)
+                            outcome.update(is_error=tool_result.is_error, status=status,
+                                           result_chars=len(tool_result.content))
+                            if tool_result.receipt is not None:
+                                outcome["effect"] = tool_result.receipt.effect
+                            stage = "checkpoint"
                             session.append(tool_result)
                             checkpoint()
                         except KeyboardInterrupt:
@@ -190,12 +223,15 @@ class AgentLoop:
                             raise
                         finally:
                             if self.hooks is not None:
-                                self.hooks.emit(HookEvent.POST_TOOL, tool=tool_name, status=status)
+                                self.hooks.emit(HookEvent.POST_TOOL, tool=hook_name, status=status)
 
             stop_reason = "max_rounds"
             return AgentRunResult("max_rounds", model_calls, tool_calls, None)
         except KeyboardInterrupt:
             stop_reason = "cancelled"
+            raise
+        except Exception as exc:
+            emit("run_error", round=round_number, stage=stage, error_type=type(exc).__name__)
             raise
         finally:
             emit(

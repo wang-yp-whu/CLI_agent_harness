@@ -11,10 +11,11 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from .session import AssistantMessage, JSONValue, Message, Session, ToolCall, ToolReceipt, ToolResultMessage, UserMessage
 
-SESSION_FORMAT_VERSION = 2
+SESSION_FORMAT_VERSION = 3
 
 
 class SessionPersistenceError(ValueError):
@@ -111,6 +112,7 @@ def save_private_json(path: Path, document: dict[str, JSONValue]) -> None:
 def _encode_session(session: Session, checkpoint: str) -> dict[str, JSONValue]:
     return {
         "version": SESSION_FORMAT_VERSION,
+        "session_id": session.id,
         "messages": [_encode_message(message) for message in session.messages],
         "last_checkpoint": checkpoint,
         **({"local_only": True} if session.local_only else {}),
@@ -120,11 +122,13 @@ def _encode_session(session: Session, checkpoint: str) -> dict[str, JSONValue]:
 def _decode_session(value: object) -> Session:
     document = _object(value, "顶层")
     version = document.get("version")
-    if type(version) is not int or version not in {1, SESSION_FORMAT_VERSION}:
+    if type(version) is not int or version not in {1, 2, SESSION_FORMAT_VERSION}:
         raise SessionPersistenceError(
             f"不支持的版本 {version!r}，当前版本为 {SESSION_FORMAT_VERSION}。"
         )
     keys = {"version", "messages"}
+    if version == SESSION_FORMAT_VERSION:
+        keys.add("session_id")
     if version != 1:
         keys.add("last_checkpoint")
         if "local_only" in document:
@@ -140,6 +144,15 @@ def _decode_session(value: object) -> Session:
     if version != 1:
         session.last_checkpoint = _string(document["last_checkpoint"], "last_checkpoint")
         session.local_only = document.get("local_only", False)
+    if version == SESSION_FORMAT_VERSION:
+        session_id = _string(document["session_id"], "session_id")
+        try:
+            canonical_id = UUID(session_id).hex
+        except ValueError:
+            canonical_id = None
+        if canonical_id != session_id:
+            raise SessionPersistenceError("session_id 必须是 32 位小写十六进制 UUID。")
+        session.id = session_id
     for index, raw_message in enumerate(raw_messages):
         try:
             session.append(_decode_message(raw_message, version=version))

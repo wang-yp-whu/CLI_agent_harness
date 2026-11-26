@@ -131,7 +131,9 @@ class TaskRecoveryTests(unittest.TestCase):
         code, out, err = self.cli("--resume")
         self.assertEqual(code, 0, err)
         self.assertIn("5", out)
-        self.assertEqual(json.loads(self.session.read_text())["version"], 2)
+        upgraded = json.loads(self.session.read_text())
+        self.assertEqual(upgraded["version"], 3)
+        self.assertEqual(len(upgraded["session_id"]), 32)
 
     def test_status_missing_file_does_not_create_lock_or_directory(self):
         self.session = self.root / "missing" / "session.json"

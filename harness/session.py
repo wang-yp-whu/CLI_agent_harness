@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from typing import ClassVar, Literal
+from uuid import uuid4
 
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
@@ -59,6 +60,7 @@ class Session:
 
     def __init__(self) -> None:
         self._messages: list[Message] = []
+        self.id = uuid4().hex
         self.last_checkpoint: str | None = None
         self.local_only = False
 
