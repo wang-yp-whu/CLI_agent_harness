@@ -61,6 +61,13 @@ class PermissionPolicy:
             )
         except (OSError, UnicodeError, RuntimeError, json.JSONDecodeError) as exc:
             raise PermissionConfigError(f"无法读取权限配置（{exc}）。") from exc
+        policy = cls.from_config(config)
+        if unknown := policy.configured_tools - tool_names:
+            raise PermissionConfigError(f"未知工具权限项：{sorted(unknown)!r}。")
+        return policy
+
+    @classmethod
+    def from_config(cls, config: object) -> "PermissionPolicy":
         if not isinstance(config, dict) or config.keys() - {"allow", "deny", "require_approval"}:
             raise PermissionConfigError(
                 "权限配置必须是 JSON 对象，支持 allow、deny 和 require_approval 字段。"
@@ -69,19 +76,23 @@ class PermissionPolicy:
         allow = _read_tool_names(config, "allow")
         deny = _read_tool_names(config, "deny") or frozenset()
         approval = _read_tool_names(config, "require_approval") or frozenset()
-        configured = (allow or frozenset()) | deny | approval
-        if unknown := configured - tool_names:
-            raise PermissionConfigError(f"未知工具权限项：{sorted(unknown)!r}。")
         if overlap := deny & approval:
             raise PermissionConfigError(f"工具不能同时 deny 和 require_approval：{sorted(overlap)!r}。")
         return cls(allow, deny, approval)
 
+    @property
+    def configured_tools(self) -> frozenset[str]:
+        return (self.allow_tools or frozenset()) | self.deny_tools | self.approval_tools
+
     def check(self, call: ToolCall) -> PermissionCheck:
-        if call.name in self.deny_tools:
+        return self.check_name(call.name)
+
+    def check_name(self, name: str) -> PermissionCheck:
+        if name in self.deny_tools:
             return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具在 deny 列表中。", "deny_list")
-        if self.allow_tools is not None and call.name not in self.allow_tools:
+        if self.allow_tools is not None and name not in self.allow_tools:
             return PermissionCheck(PermissionAction.DENY, "权限策略拒绝：工具不在 allow 列表中。", "outside_allow_list")
-        if call.name in self.approval_tools:
+        if name in self.approval_tools:
             return PermissionCheck(PermissionAction.APPROVE, "工具需要用户审批。", "approval_list")
         return PermissionCheck(PermissionAction.ALLOW)
 

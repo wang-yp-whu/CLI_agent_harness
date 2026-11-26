@@ -10,11 +10,14 @@ import selectors
 import signal
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
 
+from .permissions import PermissionAction, PermissionConfigError, PermissionPolicy
 from .session import JSONValue
 from .tools import ToolDefinition, ToolRegistry
 
@@ -64,9 +67,18 @@ class MCPServerConfig:
     cwd: Path | None = None
     timeouts: _Timeouts = field(default_factory=_Timeouts)
     tool_effects: dict[str, str] = field(default_factory=dict)
+    name: str = "default"
+    permissions: PermissionPolicy = field(default_factory=PermissionPolicy)
 
     @classmethod
     def load(cls, path: str) -> MCPServerConfig:
+        configs = cls.load_many(path)
+        if len(configs) != 1:
+            raise MCPConfigError("MCP 配置包含多个服务，请使用 MCPServerConfig.load_many。")
+        return configs[0]
+
+    @classmethod
+    def load_many(cls, path: str) -> tuple[MCPServerConfig, ...]:
         config_path = Path(path).expanduser()
         try:
             value = json.loads(config_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
@@ -74,15 +86,40 @@ class MCPServerConfig:
             raise MCPConfigError("无法读取 MCP 配置，请检查路径、权限与 JSON 格式。") from exc
         if not isinstance(value, dict):
             raise MCPConfigError("MCP 配置必须是 JSON object。")
+        if "servers" in value:
+            if set(value) != {"servers"} or not isinstance(value["servers"], list) or not value["servers"]:
+                raise MCPConfigError("多服务 MCP 配置必须只包含非空 servers 数组。")
+            raw_servers = value["servers"]
+            multi = True
+        else:
+            raw_servers = [value]
+            multi = False
+        configs = tuple(cls._load_one(config_path, item, multi=multi, index=index)
+                        for index, item in enumerate(raw_servers, start=1))
+        if len({config.name for config in configs}) != len(configs):
+            raise MCPConfigError("MCP 服务 name 必须唯一。")
+        if multi:
+            prefixes = sorted(config.prefix for config in configs)
+            if not prefixes[0] or any(right.startswith(left) for left, right in zip(prefixes, prefixes[1:])):
+                raise MCPConfigError("多服务 MCP 的 prefix 必须非空且互不重叠。")
+        return configs
+
+    @classmethod
+    def _load_one(cls, config_path: Path, value: object, *, multi: bool, index: int) -> MCPServerConfig:
+        if not isinstance(value, dict):
+            raise MCPConfigError(f"第 {index} 个 MCP 服务必须是 JSON object。")
         unknown = set(value) - {
-            "command", "args", "env", "prefix", "protocol_version", "inherit_env", "cwd", "timeouts", "tool_effects",
+            "name", "command", "args", "env", "prefix", "protocol_version", "inherit_env", "cwd",
+            "timeouts", "tool_effects", "permissions",
         }
         if unknown:
             raise MCPConfigError(f"MCP 配置包含未知字段：{sorted(unknown)!r}。")
-
         command = value.get("command")
         if not _process_string(command) or not command.strip():
             raise MCPConfigError("MCP 配置的 command 必须是非空字符串。")
+        raw_name = value.get("name", None if multi else "default")
+        if not isinstance(raw_name, str) or not _TOOL_NAME.fullmatch(raw_name):
+            raise MCPConfigError("MCP 配置的 name 必须是 1–64 位 ASCII 字母、数字、下划线或连字符。")
         args = value.get("args", [])
         if not isinstance(args, list) or not all(_process_string(item) for item in args):
             raise MCPConfigError("MCP 配置的 args 必须是字符串数组。")
@@ -92,13 +129,12 @@ class MCPServerConfig:
         inherit_env = value.get("inherit_env", [])
         if not isinstance(inherit_env, list) or not all(_env_name(item) for item in inherit_env):
             raise MCPConfigError("MCP 配置的 inherit_env 必须是环境变量名数组。")
-        prefix = value.get("prefix", "mcp_")
+        prefix = value.get("prefix", "mcp_" if not multi else f"{raw_name}_")
         if not isinstance(prefix, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{0,63}", prefix):
             raise MCPConfigError("MCP 配置的 prefix 仅支持 ASCII 字母、数字、下划线与连字符。")
         protocol_version = value.get("protocol_version", "2025-06-18")
         if not isinstance(protocol_version, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", protocol_version):
             raise MCPConfigError("MCP 配置的 protocol_version 必须是 YYYY-MM-DD 格式。")
-
         cwd = None
         if "cwd" in value:
             raw_cwd = value["cwd"]
@@ -110,22 +146,27 @@ class MCPServerConfig:
                 raise MCPConfigError("MCP 配置的 cwd 不存在或不可访问。") from exc
             if not cwd.is_dir():
                 raise MCPConfigError("MCP 配置的 cwd 不是目录。")
-
         limits = value.get("timeouts", {})
         if not isinstance(limits, dict) or limits.keys() - {"startup", "initialize", "discovery", "call", "shutdown"}:
             raise MCPConfigError("MCP 配置的 timeouts 含未知字段或不是 JSON object。")
-        for name, seconds in limits.items():
-            maximum = 5 if name == "shutdown" else 120
+        for timeout_name, seconds in limits.items():
+            maximum = 5 if timeout_name == "shutdown" else 120
             if type(seconds) not in (int, float) or not 0.05 <= seconds <= maximum:
-                raise MCPConfigError(f"MCP 超时 {name} 必须在 0.05 到 {maximum} 秒之间。")
+                raise MCPConfigError(f"MCP 超时 {timeout_name} 必须在 0.05 到 {maximum} 秒之间。")
         effects = value.get("tool_effects", {})
         if not isinstance(effects, dict) or any(
             not _TOOL_NAME.fullmatch(name) or not isinstance(effect, str) or effect not in _EFFECTS
             for name, effect in effects.items()
         ):
             raise MCPConfigError("MCP 配置的 tool_effects 须按原始工具名指定 read_only、write、network、high_risk 或 unknown。")
+        try:
+            permissions = PermissionPolicy.from_config(value.get("permissions", {}))
+        except PermissionConfigError as exc:
+            raise MCPConfigError(f"MCP 服务 {raw_name} 的 permissions 无效。{exc}") from exc
+        if any(not _TOOL_NAME.fullmatch(name) for name in permissions.configured_tools):
+            raise MCPConfigError("MCP 服务 permissions 须使用原始工具名。")
         return cls(command.strip(), tuple(args), env, prefix, protocol_version, tuple(inherit_env), cwd,
-                   _Timeouts(**limits), effects)
+                   _Timeouts(**limits), effects, raw_name, permissions)
 
 
 def _process_string(value: object) -> bool:
@@ -168,9 +209,11 @@ def _validate_json(value: object, depth: int = 0) -> None:
 class MCPStdioClient:
     """Own one subprocess and one in-flight request; never restart it automatically."""
 
-    def __init__(self, config: MCPServerConfig, *, warn: Callable[[str], None] | None = None) -> None:
+    def __init__(self, config: MCPServerConfig, *, warn: Callable[[str], None] | None = None,
+                 on_disconnect: Callable[[BaseException], None] | None = None) -> None:
         self.config = config
         self._warn = warn
+        self._on_disconnect = on_disconnect
         self._process: subprocess.Popen[bytes] | None = None
         self._closed = False
         self._next_id = 0
@@ -276,14 +319,14 @@ class MCPStdioClient:
     def _register_tools(self, registry: ToolRegistry) -> tuple[str, ...]:
         cursor: str | None = None
         cursors: set[str] = set()
-        definitions: list[tuple[str, ToolDefinition, bool]] = []
+        catalog = ToolRegistry()
         names: set[str] = set()
         catalog_bytes = 0
         deadline = monotonic() + self.config.timeouts.discovery
         for _ in range(_MAX_PAGES):
             result = self._request("tools/list", {} if cursor is None else {"cursor": cursor}, deadline)
             tools = result.get("tools")
-            if not isinstance(tools, list) or len(definitions) + len(tools) > _MAX_TOOLS:
+            if not isinstance(tools, list) or len(names) + len(tools) > _MAX_TOOLS:
                 raise MCPError("MCP 工具清单无效或数量超限。")
             catalog_bytes += len(_json_bytes(result))
             if catalog_bytes > _CATALOG_BYTES:
@@ -294,17 +337,27 @@ class MCPStdioClient:
                 name, description, schema = tool.get("name"), tool.get("description", ""), tool.get("inputSchema")
                 if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
                     raise MCPError("MCP 工具名不符合 Harness 格式。")
-                exposed = self.config.prefix + name
-                if not _TOOL_NAME.fullmatch(exposed) or name in names or exposed in registry.names:
-                    raise MCPError("MCP 工具名重复、冲突或过长。")
+                if name in names:
+                    raise MCPError("MCP 工具名重复。")
                 if not isinstance(description, str) or not isinstance(schema, dict):
                     raise MCPError("MCP 工具的 description 或 inputSchema 无效。")
                 names.add(name)
-                # Approval uses the user's local policy; the server cannot mark itself trusted.
+                policy = self.config.permissions.check_name(name)
+                if policy.action is PermissionAction.DENY:
+                    continue
+                exposed = self.config.prefix + name
+                if not _TOOL_NAME.fullmatch(exposed):
+                    raise MCPError("带前缀的 MCP 工具名过长。")
+                # Approval uses local policy; the server cannot mark itself trusted.
                 effect = self.config.tool_effects.get(name, "unknown")
-                approval = effect != "read_only"
+                approval = effect != "read_only" or policy.action is PermissionAction.APPROVE
                 label = f"MCP 工具 {name}（{effect}，{'需审批' if approval else '本地配置为只读'}）："
-                definitions.append((name, ToolDefinition(exposed, label + description, schema), approval))
+                try:
+                    catalog.register(ToolDefinition(exposed, label + description, schema),
+                                     partial(self.call_tool, name), requires_approval=approval,
+                                     effect="external" if effect != "read_only" else "external_read")
+                except ValueError as exc:
+                    raise MCPError(f"MCP 工具 {exposed} 的参数 schema 无效。") from exc
             cursor = result.get("nextCursor")
             if cursor is None:
                 break
@@ -315,12 +368,20 @@ class MCPStdioClient:
             raise MCPError("MCP 工具清单超过 8 页。")
         if self.config.tool_effects.keys() - names:
             raise MCPConfigError("MCP tool_effects 引用了未发现的工具，请核对原始工具名。")
-        for name, definition, approval in definitions:
-            registry.register(definition, lambda arguments, remote=name: self.call_tool(remote, arguments),
-                              requires_approval=approval, effect="external" if approval else "external_read")
-        return tuple(definition.name for _, definition, _ in definitions)
+        if self.config.permissions.configured_tools - names:
+            raise MCPConfigError("MCP permissions 引用了未发现的工具，请核对原始工具名。")
+        registry.merge(catalog)
+        return catalog.names
 
     def call_tool(self, name: str, arguments: dict[str, JSONValue]) -> JSONValue:
+        try:
+            return self._call_tool(name, arguments)
+        except (MCPError, KeyboardInterrupt) as exc:
+            if self._closed and self._on_disconnect is not None:
+                self._on_disconnect(exc)
+            raise
+
+    def _call_tool(self, name: str, arguments: dict[str, JSONValue]) -> JSONValue:
         result = self._request("tools/call", {"name": name, "arguments": arguments},
                                monotonic() + self.config.timeouts.call)
         if len(_json_bytes(result)) > _RESULT_BYTES:
@@ -444,3 +505,91 @@ class MCPStdioClient:
                 raise MCPError(f"MCP 阶段 {stage} 缺少 result object。")
             return result
         raise MCPError(f"MCP 阶段 {stage} 超时，连接已关闭，不会自动重试。")
+
+
+@dataclass(frozen=True, slots=True)
+class MCPServiceStatus:
+    name: str
+    prefix: str
+    status: str
+    tool_count: int = 0
+    stage: str | None = None
+    error: str | None = None
+    error_type: str | None = None
+    restart_count: int = 0
+
+
+class MCPServerManager:
+    """Start several independent MCP stdio services and isolate service failures."""
+
+    def __init__(self, configs: tuple[MCPServerConfig, ...], *, warn: Callable[[str], None] | None = None) -> None:
+        self._configs = configs
+        self._warn = warn
+        self._resources = ExitStack()
+        self._statuses: dict[str, MCPServiceStatus] = {
+            config.name: MCPServiceStatus(config.name, config.prefix, "configured") for config in configs
+        }
+
+    @classmethod
+    def load(cls, path: str, *, warn: Callable[[str], None] | None = None) -> MCPServerManager:
+        return cls(MCPServerConfig.load_many(path), warn=warn)
+
+    def connect_and_register(
+        self,
+        registry: ToolRegistry,
+        *,
+        on_status: Callable[[MCPServiceStatus], None] | None = None,
+    ) -> tuple[str, ...]:
+        registered: list[str] = []
+        ready = False
+        for config in self._configs:
+            stage = "connect"
+            status = MCPServiceStatus(config.name, config.prefix, "connecting", stage=stage)
+            self._set_status(status, on_status)
+            client = MCPStdioClient(config, warn=self._warn,
+                                    on_disconnect=partial(self._disconnect, config.name, on_status))
+            self._resources.callback(client.close)
+            try:
+                client.connect()
+                stage = "register_tools"
+                names = client.register_tools(registry)
+            except KeyboardInterrupt:
+                self._set_status(replace(status, status="cancelled", stage=stage), on_status)
+                raise
+            except (MCPError, OSError, ValueError) as exc:
+                client.close()
+                error = str(exc)
+                self._set_status(replace(status, status="error", stage=stage, error=error,
+                                         error_type=type(exc).__name__), on_status)
+                if self._warn is not None:
+                    self._warn(f"服务 {config.name} 加载失败：{error}")
+                continue
+            ready = True
+            registered.extend(names)
+            self._set_status(replace(status, status="ready", tool_count=len(names), stage=None), on_status)
+        if not ready:
+            raise MCPError("所有 MCP 服务均加载失败。")
+        return tuple(registered)
+
+    def statuses(self) -> tuple[MCPServiceStatus, ...]:
+        return tuple(self._statuses.values())
+
+    def close(self) -> None:
+        self._resources.close()
+
+    def _disconnect(self, name: str, callback: Callable[[MCPServiceStatus], None] | None,
+                    exc: BaseException) -> None:
+        status = self._statuses[name]
+        if status.status == "ready":
+            self._set_status(replace(status, status="disconnected", stage="tools/call",
+                                     error=str(exc) or "MCP 工具调用已取消。",
+                                     error_type=type(exc).__name__), callback)
+
+    def _set_status(
+        self,
+        status: MCPServiceStatus,
+        callback: Callable[[MCPServiceStatus], None] | None,
+    ) -> None:
+        self._statuses[status.name] = status
+        if callback is not None:
+            callback(status)

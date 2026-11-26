@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO
 
 from .agent_loop import AgentRunResult, RunFields
 from .context import clip_text, split_turns
+from .mcp_client import MCPServiceStatus
 from .permissions import PermissionAction, PermissionPolicy
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
 from .skills import SkillCatalog
@@ -38,6 +40,7 @@ class ChatInspection:
     skill_catalog: SkillCatalog | None
     explicit_skills: tuple[str, ...]
     skill_matching: str | None
+    mcp_statuses: Callable[[], tuple[MCPServiceStatus, ...]] | None = None
     active_skills: tuple[str, ...] = ()
     latest_context: RunFields | None = None
     latest_budget: BudgetReport | None = None
@@ -54,6 +57,7 @@ _COMMAND_HELP = {
     "/diff": "查看最近一次成功写入的文件差异摘要。",
     "/history": "显示当前会话最近几轮的消息摘要。",
     "/checkpoint": "显示当前任务检查点、工具状态和下一步建议。",
+    "/mcp": "显示每个 MCP 服务的名称、状态、工具数量和错误摘要。",
     "/exit": "结束交互会话（也可使用 `/quit` 或 Ctrl+D）。",
     "/quit": "结束交互会话（也可使用 `/exit` 或 Ctrl+D）。",
 }
@@ -91,6 +95,8 @@ def handle_chat_command(
         _history(state, args, out=out, err=err)
     elif command == "/checkpoint":
         _checkpoint(state, args, out=out, err=err)
+    elif command == "/mcp":
+        _mcp(state, args, out=out, err=err)
     else:
         print(f"未知命令：{_inline(name)}。输入 /help 查看可用命令。", file=err)
     return "handled"
@@ -111,7 +117,7 @@ def _help(args: list[str], *, out: TextIO, err: TextIO) -> None:
     if not args:
         print("可用交互命令（均为只读，/exit 和 /quit 除外）：", file=out)
         for command in ("/help", "/status", "/context", "/tools", "/skills", "/diff",
-                        "/history", "/checkpoint", "/exit"):
+                        "/history", "/checkpoint", "/mcp", "/exit"):
             print(f"  {command:<12} {_COMMAND_HELP[command]}", file=out)
         print("以 // 开头可将前导 / 作为普通消息发送。", file=out)
         return
@@ -286,6 +292,21 @@ def _history(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO
         assistant = last.content if isinstance(last, AssistantMessage) and not last.tool_calls else "（尚无最终答复）"
         print(f"  {index}. 用户：{_inline(turn[0].content, 160)}", file=out)
         print(f"     助手：{_inline(assistant, 160)}", file=out)
+
+
+def _mcp(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
+    if not _expects_no_args("/mcp", args, err=err):
+        return
+    services = state.mcp_statuses() if state.mcp_statuses is not None else ()
+    if not services:
+        print("当前没有启用 MCP 服务。", file=out)
+        return
+    print(f"MCP 服务（{len(services)} 个）：", file=out)
+    for service in services:
+        print(f"  - {service.name} [{service.status}] prefix={service.prefix} "
+              f"tools={service.tool_count} restarts={service.restart_count}", file=out)
+        if service.error is not None:
+            print(f"    {service.stage}: {_inline(service.error)}", file=out)
 
 
 def _checkpoint(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
