@@ -14,3 +14,7 @@ __pycache__/
 /.harness/memory.json
 /.harness/.memory.json.harness.lock
 /.harness/.memory.json.*.tmp
+
+# Local development documents.
+/AGENTS.md
+/模块清单.md

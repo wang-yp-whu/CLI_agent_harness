@@ -1,44 +1,22 @@
 # CLI Agent Harness
 
-一个可在 macOS 或 Linux 终端运行的 Python Agent Harness。可以使用本机 Ollama，在会话中调用工具、保留上下文和检查点，并显示每轮耗时及模型实报的 Token 用量。默认不接入文件、Shell、网页搜索或 MCP 工具。
+一个面向 macOS 和 Linux 的 Python 命令行 Agent Harness。它支持通过 Ollama 运行本地 `qwen3:8b`，也支持通过 DeepSeek API 使用云端模型。Harness 负责组装上下文、驱动模型与工具之间的循环，并在文件写入、任务中断和会话恢复时管理执行状态。
 
-## 先离线试跑
+**[查看运行指南](how_to_run.md)**，包含 Conda 环境配置、本地 `qwen3:8b` 和 DeepSeek API 的启动命令，以及文件审批和会话恢复示例。
 
-在仓库根目录执行。需要 Conda；已有 `cli-agent-harness` 环境可跳过第一条命令。
+## 核心能力
 
-```sh
-./scripts/setup-env
-./scripts/run-harness --provider fake '计算 2+3'
-```
+- **分层上下文**：将系统提示、项目规则、工具定义、旧对话摘要、近期完整回合和当前输入分开组织。上下文策略可替换，输入超出预算时优先压缩或裁剪低优先级内容。
+- **工具调用与权限**：校验模型给出的工具参数。内置文件工具限制在指定工作区内，写操作展示预览并请求审批，编辑前重新检查文件版本。
+- **会话与中断恢复**：持久化消息和工具结果。对于可能已产生副作用、但结果尚未保存的调用，支持先人工核对，再从检查点继续。
+- **扩展与观测**：支持 MCP stdio、Skill 语义匹配和本地长期记忆。终端显示每轮耗时与模型实报的 Token 用量，运行日志支持只读回放。
 
-预期看到 `计算结果：5`。`fake` 是确定性的离线演示后端，不需要模型或 API Key。
+## 代码结构
 
-## 使用本地 qwen3:8b
-
-安装 Ollama 后，先在一个终端运行 `./scripts/serve-local-model`。如果这个项目的 Ollama 已在 `127.0.0.1:11435` 运行，直接使用现有服务。在另一个终端的仓库根目录运行：
-
-```sh
-# 仅首次需要；已有本地模型可跳过
-OLLAMA_HOST=127.0.0.1:11435 ollama pull qwen3:8b
-./scripts/run-harness --config examples/config/ollama.json --doctor
-./scripts/run-harness --config examples/config/ollama.json --chat
-```
-
-聊天时输入 `/help` 查看交互命令、`/context` 查看上下文和用量、`/exit` 退出。若要测试连续工作和文件审批，先用独立的临时目录：
-
-```sh
-workspace=$(mktemp -d)
-./scripts/run-harness --workspace "$workspace" --workspace-init
-./scripts/run-harness --config examples/config/ollama.json --workspace "$workspace" \
-  --file-tools --session demo.json --chat
-```
-
-让模型新建 `note.txt`，核对写入预览后批准；下一轮再让它读取文件。退出后用同一工作区和 `--session demo.json` 重启即可加载历史。`--resume` 则用于继续**未完成**的回合，不是恢复已结束的对话。
-
-## 常见选择
-
-- **云端 DeepSeek**：用 `examples/config/deepseek.json`，凭据只通过调用终端的 `DEEPSEEK_API_KEY` 环境变量传入。不把密钥保存到配置文件，也不将密钥发给模型。
-- **自动 Skill**：默认关闭；`--auto-skills` 默认需要本机 Embedding。没有 Embedding 模型时，可显式用 `--auto-skills --skill-matching lexical`，也可完全不启用自动匹配。聊天模型本身不依赖 Embedding。
-- **排错**：`--show-config` 查看设置及来源，`--doctor` 检查所选服务。`--show-context` 会打印上下文正文，不要将含敏感信息的输出分享或提交。
-
-详见[模块清单](模块清单.md)，其中包含上下文、文件边界、会话恢复、MCP、权限和日志的完整用法。
+| 入口 | 职责 |
+| --- | --- |
+| `harness/cli.py` | 解析配置和命令，接收输入并展示流式输出、工具状态与审批提示。 |
+| `harness/agent_loop.py` | 驱动模型请求、工具执行、结果回填与停止判断。 |
+| `harness/model_adapter.py` | 将模型服务请求和响应转换为统一的消息与工具调用格式。 |
+| `harness/context_strategies.py` | 组装上下文，选择保留的历史与摘要。 |
+| `harness/session_persistence.py` | 读写会话检查点，供后续对话和中断恢复使用。 |
