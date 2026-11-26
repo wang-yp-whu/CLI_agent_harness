@@ -1297,7 +1297,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 if run_log is not None:
                     run_log.session_event(
                         session.id, "mcp_status", service=status.name, prefix=status.prefix,
-                        status=status.status, tool_count=status.tool_count, stage=status.stage,
+                        status=status.status, tool_count=status.tool_count,
+                        capabilities=list(status.capabilities), stage=status.stage,
                         error_type=status.error_type, restart_count=status.restart_count,
                     )
 

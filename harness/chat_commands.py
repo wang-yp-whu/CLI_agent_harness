@@ -304,7 +304,8 @@ def _mcp(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) ->
     print(f"MCP 服务（{len(services)} 个）：", file=out)
     for service in services:
         print(f"  - {service.name} [{service.status}] prefix={service.prefix} "
-              f"tools={service.tool_count} restarts={service.restart_count}", file=out)
+              f"tools={service.tool_count} capabilities={','.join(service.capabilities)} "
+              f"restarts={service.restart_count}", file=out)
         if service.error is not None:
             print(f"    {service.stage}: {_inline(service.error)}", file=out)
 
