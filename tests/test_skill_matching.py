@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -11,6 +12,7 @@ from harness.cli import main
 from harness.embeddings import EmbeddingError, OllamaEmbeddingProvider, _parse_embeddings
 from harness.session import AssistantMessage
 from harness.skill_matching import (
+    QWEN3_EMBEDDING_THRESHOLD, QWEN3_QUERY_PREFIX,
     HybridSkillSelector,
     LexicalSkillSelector,
     SemanticSkillSelector,
@@ -96,6 +98,31 @@ class SkillMatchingTests(unittest.TestCase):
         self.assertEqual(provider.calls[2], (second_prompt,))
         self.assertEqual(len(provider.calls), 3)
 
+    def test_changed_description_is_reembedded_without_refreshing_others(self) -> None:
+        prompt = "query"
+        changed = Skill(self.file.name, "Updated description", "new instructions", self.file.path)
+        updated_catalog = SkillCatalog((changed, self.math, self.web))
+        provider = MappingEmbeddingProvider({
+            prompt: (1.0, 0.0), self.file.description: (1.0, 0.0),
+            changed.description: (-1.0, 0.0), self.math.description: (0.0, 1.0),
+            self.web.description: (0.0, -1.0),
+        })
+        selector = SemanticSkillSelector(provider)
+        self.assertEqual(selector.select(self.catalog, prompt), (self.file,))
+        self.assertEqual(selector.select(updated_catalog, prompt), ())
+        self.assertEqual(provider.calls[2:], [(changed.description,), (prompt,)])
+
+    def test_semantic_debug_reports_threshold_and_limit_rejections(self) -> None:
+        prompt = "query"
+        events = []
+        provider = MappingEmbeddingProvider({
+            prompt: (1.0, 0.0), self.file.description: (1.0, 0.0),
+            self.math.description: (0.8, 0.6), self.web.description: (0.0, 1.0),
+        })
+        selector = SemanticSkillSelector(provider, threshold=0.7, max_skills=1, on_report=events.append)
+        self.assertEqual(selector.select(self.catalog, prompt), (self.file,))
+        self.assertEqual([row.reason for row in events[0].candidates], ["selected", "limit", "below_threshold"])
+
     def test_incompatible_dimensions_and_zero_vectors_fail_closed(self) -> None:
         prompt = "query"
         provider = MappingEmbeddingProvider({
@@ -127,13 +154,16 @@ class SkillMatchingTests(unittest.TestCase):
                 raise EmbeddingError("Ollama unavailable")
 
         messages: list[str] = []
+        traces = []
         selector = HybridSkillSelector(
-            SemanticSkillSelector(BrokenProvider()), LexicalSkillSelector(), messages.append,
+            SemanticSkillSelector(BrokenProvider()), LexicalSkillSelector(on_report=traces.append), messages.append,
         )
         selected = selector.select(catalog, "请读取工作区里的配置文件")
 
         self.assertEqual(tuple(skill.name for skill in selected), ("file-tools",))
         self.assertEqual([str(message) for message in messages], ["Ollama unavailable"])
+        self.assertEqual(traces[0].method, "lexical")
+        self.assertEqual([row.reason for row in traces[0].candidates], ["selected", "insufficient_overlap"])
 
     def test_ollama_url_is_restricted_to_loopback(self) -> None:
         OllamaEmbeddingProvider(base_url="http://localhost:11435")
@@ -168,7 +198,7 @@ class SkillMatchingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             provider = MappingEmbeddingProvider({
-                prompt: (1.0, 0.0),
+                QWEN3_QUERY_PREFIX + prompt: (1.0, 0.0),
                 "Manage local project documents and filesystem content": (1.0, 0.0),
             })
             contexts = []
@@ -179,16 +209,24 @@ class SkillMatchingTests(unittest.TestCase):
 
             with (patch("harness.cli.OllamaEmbeddingProvider", return_value=provider),
                   patch("harness.cli.respond", side_effect=model),
-                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr):
                 code = main([
                     "--skills-dir", directory, "--auto-skills", "--skill-matching", "semantic",
-                    "--no-turn-stats", prompt,
+                    "--no-turn-stats", "--skill-debug", prompt,
                 ])
 
         self.assertEqual(code, 0)
         self.assertEqual(len(contexts), 1)
         self.assertIn('<skill name="files">', contexts[0].system_prompt)
         self.assertIn("Injected file instructions", contexts[0].system_prompt)
+        trace = next(line.removeprefix("[Skill debug] ") for line in stderr.getvalue().splitlines()
+                     if line.startswith("[Skill debug] "))
+        self.assertEqual(json.loads(trace), {
+            "method": "semantic", "threshold": QWEN3_EMBEDDING_THRESHOLD,
+            "candidates": [{"name": "files", "score": 1.0, "reason": "selected"}],
+        })
+        self.assertNotIn(prompt, trace)
+        self.assertNotIn("Injected file instructions", trace)
 
     def test_semantic_service_failure_is_clear_and_does_not_silently_fallback(self) -> None:
         with TemporaryDirectory() as directory:
