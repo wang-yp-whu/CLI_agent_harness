@@ -182,6 +182,12 @@ class WorkspaceFiles:
         parts = self._path(path)
         if Path(parts[-1]).suffix != ".py":
             raise ValueError("只能验证工作区内的 .py 文件。")
+        return self._text_snapshot(parts)
+
+    def text_snapshot(self, path: str) -> tuple[str, dict[str, str]]:
+        return self._text_snapshot(self._path(path))
+
+    def _text_snapshot(self, parts: tuple[str, ...]) -> tuple[str, dict[str, str]]:
         with self._directory(parts[:-1]) as descriptor:
             source, _ = _read_text(descriptor, parts[-1])
             self._verify_directory(parts[:-1], descriptor)
