@@ -54,6 +54,9 @@ class ModelContext:
     current_turn: Turn
     retrieved_references: tuple[RetrievedReference, ...] = ()
     project_rules: str | None = None
+    turn_skills: tuple[str, ...] = ()
+    dynamic_layers_placement: Literal["before_history", "before_current_turn"] = "before_history"
+    stable_tool_order: bool = False
 
 
 class HistorySummarizer(Protocol):
@@ -121,6 +124,12 @@ def context_json_fields(value: object) -> dict[str, object]:
         del values["retrieved_references"]
     if isinstance(value, ModelContext) and value.project_rules is None:
         del values["project_rules"]
+    if isinstance(value, ModelContext) and not value.turn_skills:
+        del values["turn_skills"]
+    if isinstance(value, ModelContext) and value.dynamic_layers_placement == "before_history":
+        del values["dynamic_layers_placement"]
+    if isinstance(value, ModelContext) and not value.stable_tool_order:
+        del values["stable_tool_order"]
     if isinstance(value, RetrievedReference) and value.kind == "session":
         del values["kind"]
     if isinstance(value, ToolResultMessage):

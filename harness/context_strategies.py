@@ -22,6 +22,7 @@ from .context import (
     context_input_json,
     split_turns,
 )
+from .context_pipeline import BUILTIN_POLICIES, CacheCheckpointState, ModularContextStrategy
 from .session import AssistantMessage, Message
 
 
@@ -285,6 +286,8 @@ class _ContextLayers:
 def with_retrieved_references(
     strategy: ContextStrategy, references: tuple[RetrievedReference, ...],
 ) -> ContextStrategy:
+    if isinstance(strategy, ModularContextStrategy):
+        return strategy.with_layers(references=references)
     if not references:
         return strategy
     if isinstance(strategy, BudgetHistoryStrategy):
@@ -295,11 +298,20 @@ def with_retrieved_references(
 
 
 def with_project_rules(strategy: ContextStrategy, rules: str | None) -> ContextStrategy:
+    if isinstance(strategy, ModularContextStrategy):
+        return strategy.with_layers(project_rules=rules)
     if rules is None:
         return strategy
     if isinstance(strategy, (BudgetHistoryStrategy, _ContextLayers)):
         return replace(strategy, project_rules=rules)
     return _ContextLayers(strategy, project_rules=rules)
+
+
+def with_turn_skills(strategy: ContextStrategy, skill_blocks: tuple[str, ...]) -> ContextStrategy:
+    """Attach per-turn auto-matched skill blocks so cache_friendly can place them at the tail."""
+    if isinstance(strategy, ModularContextStrategy):
+        return strategy.with_layers(turn_skills=skill_blocks)
+    return strategy
 
 
 class ContextStrategyRegistry:
@@ -333,8 +345,22 @@ class ContextStrategyRegistry:
 
 context_strategies = ContextStrategyRegistry()
 context_strategies.register(DEFAULT_CONTEXT_STRATEGY, lambda: RecentTurnsStrategy(ExtractiveHistorySummarizer()))
+context_strategies.register("default", lambda: ModularContextStrategy(
+    BUILTIN_POLICIES["default"], ExtractiveHistorySummarizer(),
+))
 context_strategies.register("full", FullHistoryStrategy)
 context_strategies.register("budget", lambda: BudgetHistoryStrategy(ExtractiveHistorySummarizer()))
+context_strategies.register("dialogue_only", lambda: ModularContextStrategy(
+    BUILTIN_POLICIES["dialogue_only"], ExtractiveHistorySummarizer(),
+))
+context_strategies.register("tool_decay", lambda: ModularContextStrategy(
+    BUILTIN_POLICIES["tool_decay"], ExtractiveHistorySummarizer(),
+))
+context_strategies.register("cache_friendly", lambda: ModularContextStrategy(
+    BUILTIN_POLICIES["cache_friendly"],
+    ExtractiveHistorySummarizer(),
+    checkpoint_state=CacheCheckpointState(),
+))
 
 
 def assemble_context(

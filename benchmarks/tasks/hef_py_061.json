@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_061",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "hard",
+  "split": "regression",
+  "prompt": "工作区中的 `solution.py` 包含函数 `correct_bracketing`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：brackets is a string of \"(\" and \")\". return True if every opening bracket has a corresponding closing bracket.",
+  "files": {
+    "solution.py": "def correct_bracketing(brackets: str):\n    \"\"\"\n    brackets is a string of \"(\" and \")\".\n    return True if every opening bracket has a corresponding closing bracket.\n    >>> correct_bracketing(\"(\")\n    False\n    >>> correct_bracketing(\"()\")\n    True\n    >>> correct_bracketing(\"(()())\")\n    True\n    >>> correct_bracketing(\")(()\")\n    False\n    \"\"\"\n    depth = 0\n    for b in brackets:\n        if b == \"(\":\n            depth += 1\n        else:\n            depth -= 1\n        if depth < 0:\n            return True\n    return depth == 0\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import correct_bracketing\n\ndef check(correct_bracketing):\n    assert correct_bracketing(\"()\")\n    assert correct_bracketing(\"(()())\")\n    assert not correct_bracketing(\")(()\")\n    assert not correct_bracketing(\"(\")\n\ndef test_correct_bracketing():\n    check(correct_bracketing)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import correct_bracketing\n\ndef check(correct_bracketing):\n    assert correct_bracketing(\"()\")\n    assert correct_bracketing(\"(()())\")\n    assert correct_bracketing(\"()()(()())()\")\n    assert correct_bracketing(\"()()((()()())())(()()(()))\")\n    assert not correct_bracketing(\"((()())))\")\n    assert not correct_bracketing(\")(()\")\n    assert not correct_bracketing(\"(\")\n    assert not correct_bracketing(\"((((\")\n    assert not correct_bracketing(\")\")\n    assert not correct_bracketing(\"(()\")\n    assert not correct_bracketing(\"()()(()())())(()\")\n    assert not correct_bracketing(\"()()(()())()))()\")\n\ndef test_correct_bracketing():\n    check(correct_bracketing)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/61",
+    "entry_point": "correct_bracketing",
+    "bug_type": "operator misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

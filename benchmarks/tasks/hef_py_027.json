@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_027",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "easy",
+  "split": "held_out",
+  "prompt": "工作区中的 `solution.py` 包含函数 `flip_case`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：For a given string, flip lowercase characters to uppercase and uppercase to lowercase. 'hELLO'",
+  "files": {
+    "solution.py": "def flip_case(string: str) -> str:\n    \"\"\"\n    For a given string, flip lowercase characters to uppercase and uppercase to lowercase.\n    >>> flip_case('Hello')\n    'hELLO'\n    \"\"\"\n    return string.lower()\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import flip_case\n\ndef check(flip_case):\n    assert flip_case('Hello') == 'hELLO'\n\ndef test_flip_case():\n    check(flip_case)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import flip_case\n\ndef check(flip_case):\n    assert flip_case('') == ''\n    assert flip_case('Hello!') == 'hELLO!'\n    assert flip_case('These violent delights have violent ends') == 'tHESE VIOLENT DELIGHTS HAVE VIOLENT ENDS'\n\ndef test_flip_case():\n    check(flip_case)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/27",
+    "entry_point": "flip_case",
+    "bug_type": "function misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

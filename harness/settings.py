@@ -16,6 +16,7 @@ DEFAULTS = {
     "provider": "fake", "model": None, "base_url": None, "max_rounds": 8,
     "context_strategy": DEFAULT_CONTEXT_STRATEGY, "context_budget": None,
     "context_window": None, "reserve_output_tokens": None,
+    "history_turns": None, "no_history_summary": False, "keep_recent_tools": None,
     "summary_model": None, "summary_base_url": None,
     "auto_skills": False, "skill_matching": None, "skill_embedding_model": None,
     "skill_embedding_url": None, "skill_threshold": None, "stream": False,
@@ -26,7 +27,8 @@ _CHOICES = {
     "skill_matching": ("semantic", "lexical", "hybrid"),
 }
 _INTEGERS = {"max_rounds", "context_budget", "context_window", "reserve_output_tokens"}
-_BOOLEANS = {"auto_skills", "stream"}
+_NON_NEGATIVE_INTEGERS = {"history_turns", "keep_recent_tools"}
+_BOOLEANS = {"auto_skills", "stream", "no_history_summary"}
 _EMBEDDING_KEYS = ("skill_embedding_model", "skill_embedding_url", "skill_threshold")
 
 
@@ -65,7 +67,7 @@ def _convert(key: str, value: object, source: str) -> object:
     if source == "env":
         assert isinstance(value, str)
         try:
-            if key in _INTEGERS:
+            if key in _INTEGERS or key in _NON_NEGATIVE_INTEGERS:
                 value = int(value)
             elif key == "skill_threshold":
                 value = float(value)
@@ -75,6 +77,8 @@ def _convert(key: str, value: object, source: str) -> object:
             raise ValueError(error) from None
     if key in _INTEGERS:
         valid = type(value) is int and value > 0
+    elif key in _NON_NEGATIVE_INTEGERS:
+        valid = type(value) is int and value >= 0
     elif key in _BOOLEANS:
         valid = type(value) is bool
     elif key == "skill_threshold":

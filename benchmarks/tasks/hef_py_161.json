@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_161",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `solve`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：You are given a string s. if s[i] is a letter, reverse its case from lower to upper or vise versa,",
+  "files": {
+    "solution.py": "def solve(s):\n    \"\"\"\n    You are given a string s.\n    if s[i] is a letter, reverse its case from lower to upper or vise versa,\n    otherwise keep it as it is.\n    If the string contains no letters, reverse the string.\n    The function should return the resulted string.\n    Examples\n    solve(\"1234\") = \"4321\"\n    solve(\"ab\") = \"AB\"\n    solve(\"#a@C\") = \"#A@c\"\n    \"\"\"\n    flg = 0\n    idx = 0\n    new_str = list(s)\n    for i in s:\n        if i.isalpha():\n            new_str[idx] = i\n            flg = 1\n        idx += 1\n    s = \"\"\n    for i in new_str:\n        s += i\n    if flg == 0:\n        return s[len(s)::-1]\n    return s\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import solve\n\ndef check(solve):\n    # Check some simple cases\n    assert solve(\"1234\") == \"4321\"\n    assert solve(\"ab\") == \"AB\"\n    assert solve(\"#a@C\") == \"#A@c\"\n    # Don't remove this line:\n\ndef test_solve():\n    check(solve)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import solve\n\ndef check(solve):\n\n    # Check some simple cases\n    assert solve(\"AsDf\") == \"aSdF\"\n    assert solve(\"1234\") == \"4321\"\n    assert solve(\"ab\") == \"AB\"\n    assert solve(\"#a@C\") == \"#A@c\"\n    assert solve(\"#AsdfW^45\") == \"#aSDFw^45\"\n    assert solve(\"#6@2\") == \"2@6#\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert solve(\"#$a^D\") == \"#$A^d\"\n    assert solve(\"#ccc\") == \"#CCC\"\n\n    # Don't remove this line:\n\ndef test_solve():\n    check(solve)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/161",
+    "entry_point": "solve",
+    "bug_type": "missing logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

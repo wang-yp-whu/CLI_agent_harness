@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_007",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "easy",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `filter_by_substring`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Filter an input list of strings only for ones that contain given substring []",
+  "files": {
+    "solution.py": "from typing import List\n\n\ndef filter_by_substring(strings: List[str], substring: str) -> List[str]:\n    \"\"\"\n    Filter an input list of strings only for ones that contain given substring\n    >>> filter_by_substring([], 'a')\n    []\n    >>> filter_by_substring(['abc', 'bacd', 'cde', 'array'], 'a')\n    ['abc', 'bacd', 'array']\n    \"\"\"\n    return [x for x in strings if x in substring]\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import filter_by_substring\n\ndef check(filter_by_substring):\n    assert filter_by_substring([], 'a') == []\n    assert filter_by_substring(['abc', 'bacd', 'cde', 'array'], 'a') == ['abc', 'bacd', 'array']\n\ndef test_filter_by_substring():\n    check(filter_by_substring)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import filter_by_substring\n\ndef check(filter_by_substring):\n    assert filter_by_substring([], 'john') == []\n    assert filter_by_substring(['xxx', 'asd', 'xxy', 'john doe', 'xxxAAA', 'xxx'], 'xxx') == ['xxx', 'xxxAAA', 'xxx']\n    assert filter_by_substring(['xxx', 'asd', 'aaaxxy', 'john doe', 'xxxAAA', 'xxx'], 'xx') == ['xxx', 'aaaxxy', 'xxxAAA', 'xxx']\n    assert filter_by_substring(['grunt', 'trumpet', 'prune', 'gruesome'], 'run') == ['grunt', 'prune']\n\ndef test_filter_by_substring():\n    check(filter_by_substring)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/7",
+    "entry_point": "filter_by_substring",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

@@ -10,6 +10,7 @@ from typing import Literal, TextIO
 
 from .agent_loop import AgentRunResult, RunFields
 from .context import clip_text, split_turns
+from .context_pipeline import BUILTIN_POLICIES
 from .mcp_client import MCPServiceStatus
 from .permissions import PermissionAction, PermissionPolicy
 from .session import AssistantMessage, Session, ToolCall, ToolResultMessage, UserMessage
@@ -48,14 +49,24 @@ class ChatInspection:
     latest_budget: BudgetReport | None = None
     latest_usage: tuple[int | None, int | None] = (None, None)
     last_result: AgentRunResult | None = None
+    memory_store: object | None = None
+    global_memory_store: object | None = None
+    memory_retriever: object | None = None
+    memory_consolidator: object | None = None
+    allow_local_memory: bool = True
+    latest_memory_hits: tuple[dict[str, object], ...] = ()
+    switch_strategy: Callable[[str], str] | None = None
+    compact_context: Callable[[], str] | None = None
+    cache_status: Callable[[], dict[str, int] | None] | None = None
 
 
 _COMMAND_HELP = {
     "/help": "显示可用交互命令；`/help COMMAND` 显示单个命令说明。",
     "/status": "显示模型、上下文窗口、会话、工作区和最近一次运行状态。",
-    "/context": "显示最近一次交给模型的上下文分层、估算和裁剪统计。",
+    "/context": "查看或切换上下文策略：`/context [list|mode <策略>|compact]`。",
     "/tools": "列出工具的用途、参数 schema 和有效权限。",
     "/skills": "列出已发现的技能、显式配置和最近一次激活情况。",
+    "/memory": "管理与检索长期记忆：`/memory [list|index|pending|confirm|reject|add|forget|search|reindex|stats]`。",
     "/diff": "查看最近一次成功写入的文件差异摘要。",
     "/history": "显示当前会话最近几轮的消息摘要。",
     "/checkpoint": "显示当前任务检查点、工具状态和下一步建议。",
@@ -91,6 +102,8 @@ def handle_chat_command(
         _tools(state, args, out=out, err=err)
     elif command == "/skills":
         _skills(state, args, out=out, err=err)
+    elif command == "/memory":
+        _memory(state, args, out=out, err=err)
     elif command == "/diff":
         _diff(state, args, out=out, err=err)
     elif command == "/history":
@@ -118,7 +131,7 @@ def _inline(text: str, limit: int = 240) -> str:
 def _help(args: list[str], *, out: TextIO, err: TextIO) -> None:
     if not args:
         print("可用交互命令（不调用模型）：", file=out)
-        for command in ("/help", "/status", "/context", "/tools", "/skills", "/diff",
+        for command in ("/help", "/status", "/context", "/tools", "/skills", "/memory", "/diff",
                         "/history", "/checkpoint", "/mcp", "/exit"):
             print(f"  {command:<12} {_COMMAND_HELP[command]}", file=out)
         print("以 // 开头可将前导 / 作为普通消息发送。", file=out)
@@ -176,11 +189,51 @@ def _status(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO)
 
 
 def _context(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
-    if not _expects_no_args("/context", args, err=err):
+    if args:
+        sub = args[0].casefold()
+        rest = args[1:]
+        if sub == "list":
+            if rest:
+                print("用法：/context list", file=err)
+                return
+            print("可用上下文策略：", file=out)
+            for name in ("default", "dialogue_only", "tool_decay", "cache_friendly", "recent5", "full", "budget"):
+                policy = BUILTIN_POLICIES.get(name)
+                if policy is None:
+                    continue
+                marker = "*" if state.strategy == name else "-"
+                print(f"  {marker} {name:<15} {policy.description}", file=out)
+            return
+        if sub == "mode":
+            if len(rest) != 1:
+                print("用法：/context mode <策略名>（用 /context list 查看可用策略）", file=err)
+                return
+            if state.switch_strategy is None:
+                print("当前会话不支持动态切换上下文策略。", file=err)
+                return
+            target = rest[0].strip()
+            try:
+                message = state.switch_strategy(target)
+            except ValueError as exc:
+                print(f"切换失败：{exc}", file=err)
+                return
+            print(message, file=out)
+            return
+        if sub == "compact":
+            if rest:
+                print("用法：/context compact", file=err)
+                return
+            if state.compact_context is None:
+                print("当前会话不支持手动归档上下文。", file=err)
+                return
+            print(state.compact_context(), file=out)
+            return
+        print("用法：/context [list|mode <策略名>|compact]", file=err)
         return
+
     context = state.latest_context
     if context is None:
-        print("尚未组装过模型上下文。先输入一条消息，再使用 /context。", file=out)
+        print(f"当前策略：{state.strategy}。尚未组装过模型上下文，先输入一条消息后再使用 /context。", file=out)
         return
     parts = context["estimated_tokens_by_layer"]
     assert isinstance(parts, dict)
@@ -192,17 +245,25 @@ def _context(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO
     print(f"  round: {context['round']}", file=out)
     print(f"  estimated_input: {estimated} tokens{limit_text}", file=out)
     for name, tokens in parts.items():
+        if name == "turn_skills" and tokens == 0:
+            continue
         print(f"  {name}: {tokens}", file=out)
     for name in ("summary_kind", "summary_excerpts", "summary_omitted_turns", "history_turns", "older_turns",
-                 "tool_results_clipped"):
-        print(f"  {name}: {context[name]}", file=out)
+                 "tool_results_clipped", "tool_results_folded", "history_tools_stripped", "dynamic_layers_placement"):
+        if name in context:
+            print(f"  {name}: {context[name]}", file=out)
+    cache_info = state.cache_status() if state.cache_status is not None else None
+    if cache_info is not None:
+        print(f"  cache_compacted_until_turn: {cache_info['compacted_until_turn']}", file=out)
+        print(f"  cache_compaction_count: {cache_info['compaction_count']}", file=out)
     actual_input, actual_output = state.latest_usage
     if actual_input is not None or actual_output is not None:
         print(f"  actual_input: {actual_input} tokens  actual_output: {actual_output} tokens", file=out)
     if state.latest_budget is not None:
         report = state.latest_budget
-        for name in ("dropped_turns", "dropped_references", "clipped_results", "summary_clipped"):
-            print(f"  budget_{name}: {report[name]}", file=out)
+        for name in ("dropped_turns", "dropped_references", "clipped_results", "folded_results", "summary_clipped"):
+            if name in report:
+                print(f"  budget_{name}: {report[name]}", file=out)
 
 
 def _tools(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
@@ -323,7 +384,7 @@ def _mcp(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) ->
         health = f" health={service.health}" if service.health is not None else ""
         latency = f" latency={service.latency_ms}ms" if service.latency_ms is not None else ""
         blocked = " restart_blocked=yes" if service.restart_blocked else ""
-        print(f"  - {service.name} [{service.status}] prefix={service.prefix} "
+        print(f"  - {service.name} [{service.status}] transport={service.transport} prefix={service.prefix} "
               f"tools={service.tool_count} capabilities={','.join(service.capabilities)} "
               f"restarts={service.restart_count}{health}{latency}{blocked}", file=out)
         if service.error is not None:
@@ -339,3 +400,146 @@ def _checkpoint(state: ChatInspection, args: list[str], *, out: TextIO, err: Tex
         print(f"无法读取当前检查点：{exc}", file=err)
         return
     print(current.as_json(), file=out)
+
+
+def _memory(state: ChatInspection, args: list[str], *, out: TextIO, err: TextIO) -> None:
+    from .memory_engine import MemoryCandidate, MemoryConsolidator, MemoryStoreV3
+
+    store = state.memory_store
+    if not isinstance(store, MemoryStoreV3):
+        print("当前未启用工作区长期记忆（请使用 --workspace 与 --use-memory）。", file=out)
+        return
+
+    action = args[0].casefold() if args else "list"
+    rest = args[1] if len(args) > 1 else ""
+
+    if action == "list":
+        active = store.active_records()
+        print(f"项目长期记忆（活跃 {len(active)} 条）：", file=out)
+        if not active:
+            print("  （无）", file=out)
+            return
+        for rec in active:
+            priv = " [local-only]" if rec.local_only else ""
+            print(
+                f"  - {rec.id} [{rec.kind}]{priv} {rec.key} (hits={rec.access_count}, conf={rec.confidence:.2f}): "
+                f"{_inline(rec.value, 140)}",
+                file=out,
+            )
+        return
+
+    if action == "pending":
+        pending = store.pending_records()
+        print(f"待确认候选记忆（{len(pending)} 条）：", file=out)
+        if not pending:
+            print("  （无）", file=out)
+            return
+        for rec in pending:
+            print(f"  - {rec.id} [{rec.kind}] {rec.key}: {_inline(rec.value, 140)}", file=out)
+        return
+
+    if action == "confirm":
+        if not rest.strip():
+            print("用法：/memory confirm <ID|KEY|all>", file=err)
+            return
+        try:
+            if rest.strip().casefold() == "all":
+                items = store.confirm_all_pending()
+                print(f"已确认 {len(items)} 条待审记忆。", file=out)
+            else:
+                rec = store.set_status(rest.strip(), status="active")
+                print(f"已确认记忆：{rec.id} ({rec.key})", file=out)
+        except ValueError as exc:
+            print(str(exc), file=err)
+        return
+
+    if action in {"reject", "forget"}:
+        if not rest.strip():
+            print(f"用法：/memory {action} <ID|KEY>", file=err)
+            return
+        try:
+            rec = store.forget(rest.strip())
+            print(f"已归档移除记忆：{rec.id} ({rec.key})", file=out)
+        except ValueError as exc:
+            print(str(exc), file=err)
+        return
+
+    if action == "add":
+        parts = rest.strip().split(maxsplit=1)
+        if len(parts) != 2:
+            print("用法：/memory add <KEY> <VALUE>", file=err)
+            return
+        consolidator = state.memory_consolidator if isinstance(state.memory_consolidator, MemoryConsolidator) else MemoryConsolidator()
+        try:
+            decision = consolidator.consolidate(
+                store,
+                MemoryCandidate(key=parts[0], value=parts[1], source="chat_command"),
+                target_status="active",
+            )
+            print(f"记忆写入完成：action={decision.action} ({decision.reason})", file=out)
+        except ValueError as exc:
+            print(str(exc), file=err)
+        return
+
+    if action == "search":
+        if not rest.strip():
+            print("用法：/memory search <QUERY>", file=err)
+            return
+        retriever = state.memory_retriever
+        if retriever is None:
+            print("记忆检索器未初始化。", file=err)
+            return
+        res = retriever.retrieve(
+            rest.strip(),
+            store,
+            state.global_memory_store,
+            allow_local=state.allow_local_memory,
+            limit=5,
+            update_access=False,
+        )
+        print(f"检索结果（模式：{res.used_mode}，命中 {len(res.hits)} 条，隐藏本地 {res.withheld} 条）：", file=out)
+        for h in res.hits:
+            print(
+                f"  - {h.record.id} [{h.record.scope}:{h.record.kind}] score={h.score:.3f} "
+                f"(sem={h.semantic_score:.3f}, lex={h.lexical_score:.3f}, rec={h.recency_factor:.2f}) "
+                f"{h.record.key}: {_inline(h.record.value, 120)}",
+                file=out,
+            )
+        return
+
+    if action == "index":
+        print(store.render_index_markdown(allow_local=state.allow_local_memory).rstrip(), file=out)
+        return
+
+    if action == "reindex":
+        retriever = state.memory_retriever
+        if retriever is None or getattr(retriever, "index", None) is None or getattr(retriever, "provider", None) is None:
+            print("当前未配置本地 Embedding 向量缓存，无需重建（Markdown 真源已实时生效）。", file=out)
+            return
+        active = store.active_records()
+        try:
+            vecs = retriever.index.rebuild(active, provider=retriever.provider, model_name=retriever.model_name)
+            print(f"已从 Markdown 真源（{store.memory_dir}）重建 SQLite 向量缓存：{len(vecs)} 条。", file=out)
+        except Exception as exc:
+            print(f"向量索引重建失败：{exc}", file=err)
+        return
+
+    if action == "stats":
+        all_recs = store.records()
+        active = [r for r in all_recs if r.status == "active"]
+        pending = [r for r in all_recs if r.status == "pending"]
+        archived = store.archived_records()
+        print("长期记忆统计（Markdown-First）", file=out)
+        print(f"  markdown_dir: {store.memory_dir}", file=out)
+        print(f"  index_file: {store.index_md_path} ({'存在' if store.index_md_path.is_file() else '尚未生成'})", file=out)
+        print(f"  active: {len(active)} (semantic={sum(r.kind == 'semantic' for r in active)}, "
+              f"episodic={sum(r.kind == 'episodic' for r in active)})", file=out)
+        print(f"  pending: {len(pending)}  archived/superseded: {len(archived)}", file=out)
+        retriever = state.memory_retriever
+        if retriever is not None and getattr(retriever, "index", None) is not None:
+            idx_stats = retriever.index.stats()
+            print(f"  sqlite_cache_vectors: {idx_stats['cached_vectors']} (可删除重建)", file=out)
+        print(f"  latest_hits: {len(state.latest_memory_hits)}", file=out)
+        return
+
+    print("用法：/memory [list|index|pending|confirm|reject|add|forget|search|reindex|stats]", file=err)

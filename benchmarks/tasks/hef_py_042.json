@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_042",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "easy",
+  "split": "held_out",
+  "prompt": "工作区中的 `solution.py` 包含函数 `incr_list`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Return list with elements incremented by 1. [2, 3, 4]",
+  "files": {
+    "solution.py": "def incr_list(l: list):\n    \"\"\"\n    Return list with elements incremented by 1.\n    >>> incr_list([1, 2, 3])\n    [2, 3, 4]\n    >>> incr_list([5, 3, 5, 2, 3, 3, 9, 0, 123])\n    [6, 4, 6, 3, 4, 4, 10, 1, 124]\n    \"\"\"\n    return [(e + 2) for e in l]\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import incr_list\n\ndef check(incr_list):\n    assert incr_list([1, 2, 3]) == [2, 3, 4]\n    assert incr_list([5, 2, 5, 2, 3, 3, 9, 0, 123]) == [6, 3, 6, 3, 4, 4, 10, 1, 124]\n\ndef test_incr_list():\n    check(incr_list)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import incr_list\n\ndef check(incr_list):\n    assert incr_list([]) == []\n    assert incr_list([3, 2, 1]) == [4, 3, 2]\n    assert incr_list([5, 2, 5, 2, 3, 3, 9, 0, 123]) == [6, 3, 6, 3, 4, 4, 10, 1, 124]\n\ndef test_incr_list():\n    check(incr_list)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/42",
+    "entry_point": "incr_list",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

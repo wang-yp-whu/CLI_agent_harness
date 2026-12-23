@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_104",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "easy",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `unique_digits`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given a list of positive integers x. return a sorted list of all elements that hasn't any even digit.",
+  "files": {
+    "solution.py": "def unique_digits(x):\n    \"\"\"\n    Given a list of positive integers x. return a sorted list of all\n    elements that hasn't any even digit.\n    Note: Returned list should be sorted in increasing order.\n    For example:\n    >>> unique_digits([15, 33, 1422, 1])\n    [1, 15, 33]\n    >>> unique_digits([152, 323, 1422, 10])\n    []\n    \"\"\"\n    odd_digit_elements = []\n    for j, i in enumerate(x):\n        if all (int(c) % 2 == 1 for c in str(i)):\n            odd_digit_elements.append(i)\n            odd_digit_elements.append(j)\n    return sorted(odd_digit_elements)\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import unique_digits\n\ndef check(unique_digits):\n    # Check some simple cases\n    assert unique_digits([15, 33, 1422, 1]) == [1, 15, 33]\n    assert unique_digits([152, 323, 1422, 10]) == []\n    assert unique_digits([12345, 2033, 111, 151]) == [111, 151]\n    assert unique_digits([135, 103, 31]) == [31, 135]\n    # Check some edge cases that are easy to work out by hand.\n    assert True\n\ndef test_unique_digits():\n    check(unique_digits)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import unique_digits\n\ndef check(unique_digits):\n\n    # Check some simple cases\n    assert unique_digits([15, 33, 1422, 1]) == [1, 15, 33]\n    assert unique_digits([152, 323, 1422, 10]) == []\n    assert unique_digits([12345, 2033, 111, 151]) == [111, 151]\n    assert unique_digits([135, 103, 31]) == [31, 135]\n\n    # Check some edge cases that are easy to work out by hand.\n    assert True\n\ndef test_unique_digits():\n    check(unique_digits)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/104",
+    "entry_point": "unique_digits",
+    "bug_type": "excess logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

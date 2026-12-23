@@ -4,7 +4,7 @@ import hmac
 import json
 import os
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .agent_loop import RunFields, RunObserver
 from .context import ModelContext, split_turns
+from .context_pipeline import FOLDED_TOOL_PREFIX
 from .session import JSONValue, Message, ToolResultMessage
 from .token_budget import TokenBudget
 
@@ -42,6 +43,14 @@ class JsonlRunLog:
             value.strip() for name in ("DEEPSEEK_API_KEY", "BRAVE_SEARCH_API_KEY")
             if (value := os.getenv(name, "")).strip()
         }, key=len, reverse=True))
+
+    def add_secrets(self, secrets: Iterable[str]) -> None:
+        merged = set(self._secrets)
+        for value in secrets:
+            cleaned = value.strip()
+            if cleaned:
+                merged.add(cleaned)
+        self._secrets = tuple(sorted(merged, key=len, reverse=True))
 
     def for_turn(self, *, session_id: str, turn_id: int, provider: str, strategy: str) -> RunObserver:
         run_id = uuid4().hex
@@ -138,6 +147,30 @@ def _private_open(path: str, flags: int) -> int:
 def describe_context(context: ModelContext, messages: tuple[Message, ...]) -> RunFields:
     turns = split_turns(messages)
     included = (*context.recent_turns, context.current_turn)
+    saved_included = turns[-len(included):]
+    saved_tool_contents = {
+        msg.tool_call_id: msg.content
+        for turn in saved_included
+        for msg in turn
+        if isinstance(msg, ToolResultMessage)
+    }
+    folded = 0
+    clipped = 0
+    for turn in included:
+        for sent in turn:
+            if not isinstance(sent, ToolResultMessage):
+                continue
+            orig_content = saved_tool_contents.get(sent.tool_call_id)
+            if orig_content is None or sent.content == orig_content:
+                continue
+            if sent.content.startswith(FOLDED_TOOL_PREFIX):
+                folded += 1
+            else:
+                clipped += 1
+    history_tools_stripped = sum(
+        max(0, len(saved_turn) - len(sent_turn))
+        for sent_turn, saved_turn in zip(context.recent_turns, saved_included[:-1])
+    )
     summary = context.history_summary
     return {
         "estimated_tokens_by_layer": TokenBudget.breakdown(context),
@@ -149,12 +182,10 @@ def describe_context(context: ModelContext, messages: tuple[Message, ...]) -> Ru
         "summary_excerpts": len(summary.excerpts) if summary else 0,
         "summary_omitted_turns": summary.omitted_turns if summary else 0,
         "current_roles": [message.role for message in context.current_turn],
-        "tool_results_clipped": sum(
-            isinstance(sent, ToolResultMessage) and isinstance(saved, ToolResultMessage)
-            and sent.tool_call_id == saved.tool_call_id and sent.content != saved.content
-            for sent_turn, saved_turn in zip(included, turns[-len(included):])
-            for sent, saved in zip(sent_turn, saved_turn)
-        ),
+        "tool_results_clipped": clipped,
+        "tool_results_folded": folded,
+        "history_tools_stripped": history_tools_stripped,
+        "dynamic_layers_placement": context.dynamic_layers_placement,
     }
 
 

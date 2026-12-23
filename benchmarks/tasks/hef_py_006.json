@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_006",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "medium",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `parse_nested_parens`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Input to this function is a string represented multiple groups for nested parentheses separated by spaces. For each of the group, output the deepest level of nesting of parentheses.",
+  "files": {
+    "solution.py": "from typing import List\n\n\ndef parse_nested_parens(paren_string: str) -> List[int]:\n    \"\"\"\n    Input to this function is a string represented multiple groups for nested parentheses separated by spaces.\n    For each of the group, output the deepest level of nesting of parentheses.\n    E.g. (()()) has maximum two levels of nesting while ((())) has three.\n    >>> parse_nested_parens('(()()) ((())) () ((())()())')\n    [2, 3, 1, 3]\n    \"\"\"\n    def parse_paren_group(s):\n        depth = 0\n        max_depth = 0\n        for c in s:\n            if c == '(':\n                depth += 1\n                max_depth = max(depth, max_depth)\n            else:\n                max_depth -= 1\n\n        return max_depth\n\n    return [parse_paren_group(x) for x in paren_string.split(' ') if x]\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import parse_nested_parens\n\ndef check(parse_nested_parens):\n    assert parse_nested_parens('(()()) ((())) () ((())()())') == [2, 3, 1, 3]\n\ndef test_parse_nested_parens():\n    check(parse_nested_parens)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import parse_nested_parens\n\ndef check(parse_nested_parens):\n    assert parse_nested_parens('(()()) ((())) () ((())()())') == [2, 3, 1, 3]\n    assert parse_nested_parens('() (()) ((())) (((())))') == [1, 2, 3, 4]\n    assert parse_nested_parens('(()(())((())))') == [4]\n\ndef test_parse_nested_parens():\n    check(parse_nested_parens)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/6",
+    "entry_point": "parse_nested_parens",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

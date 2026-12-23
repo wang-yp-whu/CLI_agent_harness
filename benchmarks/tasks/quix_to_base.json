@@ -1,0 +1,24 @@
+{
+  "task_id": "quix_to_base",
+  "source": "jkoppel/QuixBugs",
+  "category": "algorithm_debug",
+  "difficulty": "medium",
+  "split": "evolution",
+  "prompt": "工作区中的 `to_base.py` 实现了经典算法 `to_base`，但存在隐藏的代码缺陷。\n请阅读 `to_base.py` 和公开测试 `test_public.py`，定位并修复 `to_base.py` 中的缺陷（注意边界条件与终止条件，不要修改测试文件），然后调用 `run_tests` 验证通过。",
+  "files": {
+    "to_base.py": "\nimport string\ndef to_base(num, b):\n    result = ''\n    alphabet = string.digits + string.ascii_uppercase\n    while num > 0:\n        i = num % b\n        num = num // b\n        result = result + alphabet[i]\n    return result\n\n\n\n\"\"\"\nInteger Base Conversion\nbase-conversion\n\n\nInput:\n    num: A base-10 integer to convert.\n    b: The target base to convert it to.\n\nPrecondition:\n    num > 0, 2 <= b <= 36.\n\nOutput:\n    A string representing the value of num in base b.\n\nExample:\n    >>> to_base(31, 16)\n    '1F'\n\"\"\"\n"
+  },
+  "public_tests": {
+    "test_public.py": "import json\nimport pytest\nfrom to_base import to_base\n\nCASES = json.loads('[[[8227, 18], \"1771\"], [[73, 8], \"111\"]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_to_base(args, expected):\n    assert to_base(*args) == expected\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "import json\nimport pytest\nfrom to_base import to_base\n\nCASES = json.loads('[[[8227, 18], \"1771\"], [[73, 8], \"111\"], [[16, 19], \"G\"], [[31, 16], \"1F\"], [[41, 2], \"101001\"], [[44, 5], \"134\"], [[27, 23], \"14\"], [[56, 23], \"2A\"], [[8237, 24], \"E75\"], [[8237, 34], \"749\"]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_to_base(args, expected):\n    assert to_base(*args) == expected\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 8,
+  "metadata": {
+    "original_task_id": "to_base",
+    "total_testcases": 10,
+    "public_testcases": 2
+  }
+}

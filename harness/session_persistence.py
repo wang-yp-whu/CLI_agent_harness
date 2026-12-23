@@ -84,6 +84,8 @@ def save_session(session: Session, path: str | os.PathLike[str]) -> None:
         raise SessionPersistenceError("会话路径不能为空。")
 
     checkpoint = datetime.now(UTC).isoformat(timespec="milliseconds")
+    if session.created_at is None:
+        session.created_at = checkpoint[:19] + "Z"
     try:
         save_private_json(session_path, _encode_session(session, checkpoint))
     except (OSError, TypeError, ValueError) as exc:
@@ -115,6 +117,7 @@ def _encode_session(session: Session, checkpoint: str) -> dict[str, JSONValue]:
         "session_id": session.id,
         "messages": [_encode_message(message) for message in session.messages],
         "last_checkpoint": checkpoint,
+        **({"created_at": session.created_at} if session.created_at else {}),
         **({"local_only": True} if session.local_only else {}),
     }
 
@@ -131,6 +134,9 @@ def _decode_session(value: object) -> Session:
         keys.add("session_id")
     if version != 1:
         keys.add("last_checkpoint")
+        if "created_at" in document:
+            _string(document["created_at"], "created_at")
+            keys.add("created_at")
         if "local_only" in document:
             if document["local_only"] is not True:
                 raise SessionPersistenceError("local_only 必须为 true。")
@@ -143,6 +149,7 @@ def _decode_session(value: object) -> Session:
     session = Session()
     if version != 1:
         session.last_checkpoint = _string(document["last_checkpoint"], "last_checkpoint")
+        session.created_at = _string(document["created_at"], "created_at") if "created_at" in document else None
         session.local_only = document.get("local_only", False)
     if version == SESSION_FORMAT_VERSION:
         session_id = _string(document["session_id"], "session_id")

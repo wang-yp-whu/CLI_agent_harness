@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_163",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "easy",
+  "split": "held_out",
+  "prompt": "工作区中的 `solution.py` 包含函数 `generate_integers`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given two positive integers a and b, return the even digits between a and b, in ascending order.",
+  "files": {
+    "solution.py": "def generate_integers(a, b):\n    \"\"\"\n    Given two positive integers a and b, return the even digits between a\n    and b, in ascending order.\n    For example:\n    generate_integers(2, 8) => [2, 4, 6, 8]\n    generate_integers(8, 2) => [2, 4, 6, 8]\n    generate_integers(10, 14) => []\n    \"\"\"\n    lower = max(2, min(a, b))\n    upper = min(8, max(a, b))\n\n    return [i for i in range(lower, upper) if i % 2 == 0]\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import generate_integers\n\ndef check(generate_integers):\n    # Check some simple cases\n    assert generate_integers(2, 10) == [2, 4, 6, 8], \"Test 1\"\n    assert generate_integers(10, 2) == [2, 4, 6, 8], \"Test 2\"\n    assert generate_integers(132, 2) == [2, 4, 6, 8], \"Test 3\"\n    assert generate_integers(17,89) == [], \"Test 4\"\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_generate_integers():\n    check(generate_integers)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import generate_integers\n\ndef check(generate_integers):\n\n    # Check some simple cases\n    assert generate_integers(2, 10) == [2, 4, 6, 8], \"Test 1\"\n    assert generate_integers(10, 2) == [2, 4, 6, 8], \"Test 2\"\n    assert generate_integers(132, 2) == [2, 4, 6, 8], \"Test 3\"\n    assert generate_integers(17,89) == [], \"Test 4\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_generate_integers():\n    check(generate_integers)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/163",
+    "entry_point": "generate_integers",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_110",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "medium",
+  "split": "regression",
+  "prompt": "工作区中的 `solution.py` 包含函数 `exchange`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：In this problem, you will implement a function that takes two lists of numbers, and determines whether it is possible to perform an exchange of elements",
+  "files": {
+    "solution.py": "def exchange(lst1, lst2):\n    \"\"\"\n    In this problem, you will implement a function that takes two lists of numbers,\n    and determines whether it is possible to perform an exchange of elements\n    between them to make lst1 a list of only even numbers.\n    There is no limit on the number of exchanged elements between lst1 and lst2.\n    If it is possible to exchange elements between the lst1 and lst2 to make\n    all the elements of lst1 to be even, return \"YES\".\n    Otherwise, return \"NO\".\n    For example:\n    exchange([1, 2, 3, 4], [1, 2, 3, 4]) => \"YES\"\n    exchange([1, 2, 3, 4], [1, 5, 3, 4]) => \"NO\"\n    It is assumed that the input lists will be non-empty.\n    \"\"\"\n    odd = 0\n    even = 0\n    for i in lst1:\n        if i%2 == 1:\n            even -= 1\n    for i in lst2:\n        if i%2 == 0:\n            odd += 1\n    if even >= odd:\n        return \"YES\"\n    return \"NO\"\n            \n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import exchange\n\ndef check(exchange):\n    # Check some simple cases\n    assert exchange([1, 2, 3, 4], [1, 2, 3, 4]) == \"YES\"\n    assert exchange([1, 2, 3, 4], [1, 5, 3, 4]) == \"NO\"\n\ndef test_exchange():\n    check(exchange)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import exchange\n\ndef check(exchange):\n\n    # Check some simple cases\n    assert exchange([1, 2, 3, 4], [1, 2, 3, 4]) == \"YES\"\n    assert exchange([1, 2, 3, 4], [1, 5, 3, 4]) == \"NO\"\n    assert exchange([1, 2, 3, 4], [2, 1, 4, 3]) == \"YES\" \n    assert exchange([5, 7, 3], [2, 6, 4]) == \"YES\"\n    assert exchange([5, 7, 3], [2, 6, 3]) == \"NO\" \n    assert exchange([3, 2, 6, 1, 8, 9], [3, 5, 5, 1, 1, 1]) == \"NO\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert exchange([100, 200], [200, 200]) == \"YES\"\n\ndef test_exchange():\n    check(exchange)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/110",
+    "entry_point": "exchange",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

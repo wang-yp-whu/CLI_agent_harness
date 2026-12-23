@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_157",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "hard",
+  "split": "regression",
+  "prompt": "工作区中的 `solution.py` 包含函数 `right_angle_triangle`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given the lengths of the three sides of a triangle. Return True if the three sides form a right-angled triangle, False otherwise.",
+  "files": {
+    "solution.py": "def right_angle_triangle(a, b, c):\n    \"\"\"\n    Given the lengths of the three sides of a triangle. Return True if the three\n    sides form a right-angled triangle, False otherwise.\n    A right-angled triangle is a triangle in which one angle is right angle or\n    90 degree.\n    Example:\n    right_angle_triangle(3, 4, 5) == True\n    right_angle_triangle(1, 2, 3) == False\n    \"\"\"\n    return c*c == a*a + b*b\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import right_angle_triangle\n\ndef check(right_angle_triangle):\n    # Check some simple cases\n    assert right_angle_triangle(3, 4, 5) == True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert right_angle_triangle(1, 2, 3) == False\n\ndef test_right_angle_triangle():\n    check(right_angle_triangle)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import right_angle_triangle\n\ndef check(right_angle_triangle):\n\n    # Check some simple cases\n    assert right_angle_triangle(3, 4, 5) == True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert right_angle_triangle(1, 2, 3) == False\n    assert right_angle_triangle(10, 6, 8) == True\n    assert right_angle_triangle(2, 2, 2) == False\n    assert right_angle_triangle(7, 24, 25) == True\n    assert right_angle_triangle(10, 5, 7) == False\n    assert right_angle_triangle(5, 12, 13) == True\n    assert right_angle_triangle(15, 8, 17) == True\n    assert right_angle_triangle(48, 55, 73) == True\n\n    # Check some edge cases that are easy to work out by hand.\n    assert right_angle_triangle(1, 1, 1) == False, \"This prints if this assert fails 2 (also good for debugging!)\"\n    assert right_angle_triangle(2, 2, 10) == False\n\ndef test_right_angle_triangle():\n    check(right_angle_triangle)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/157",
+    "entry_point": "right_angle_triangle",
+    "bug_type": "missing logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

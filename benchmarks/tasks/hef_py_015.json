@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_015",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "easy",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `string_sequence`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Return a string containing space-delimited numbers starting from 0 upto n inclusive. '0'",
+  "files": {
+    "solution.py": "def string_sequence(n: int) -> str:\n    \"\"\"\n    Return a string containing space-delimited numbers starting from 0 upto n inclusive.\n    >>> string_sequence(0)\n    '0'\n    >>> string_sequence(5)\n    '0 1 2 3 4 5'\n    \"\"\"\n    return ' '.join([str(x) for x in range(n)])\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import string_sequence\n\ndef check(string_sequence):\n    assert string_sequence(0) == '0'\n    assert string_sequence(5) == '0 1 2 3 4 5'\n\ndef test_string_sequence():\n    check(string_sequence)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import string_sequence\n\ndef check(string_sequence):\n    assert string_sequence(0) == '0'\n    assert string_sequence(3) == '0 1 2 3'\n    assert string_sequence(10) == '0 1 2 3 4 5 6 7 8 9 10'\n\ndef test_string_sequence():\n    check(string_sequence)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/15",
+    "entry_point": "string_sequence",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

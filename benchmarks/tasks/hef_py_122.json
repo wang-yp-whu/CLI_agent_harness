@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_122",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "medium",
+  "split": "regression",
+  "prompt": "工作区中的 `solution.py` 包含函数 `add_elements`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given a non-empty array of integers arr and an integer k, return the sum of the elements with at most two digits from the first k elements of arr.",
+  "files": {
+    "solution.py": "def add_elements(arr, k):\n    \"\"\"\n    Given a non-empty array of integers arr and an integer k, return\n    the sum of the elements with at most two digits from the first k elements of arr.\n    Example:\n    Input: arr = [111,21,3,4000,5,6,7,8,9], k = 4\n    Output: 24 # sum of 21 + 3\n    Constraints:\n    1. 1 <= len(arr) <= 100\n    2. 1 <= k <= len(arr)\n    \"\"\"\n    return sum(elem for elem in arr if len(str(elem)) <= 2)\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import add_elements\n\ndef check(add_elements):\n    # Check some simple cases\n    assert add_elements([111,21,3,4000,5,6,7,8,9], 4) == 24, \"This prints if this assert fails 1 (good for debugging!)\"\n    # Check some edge cases that are easy to work out by hand.\n\ndef test_add_elements():\n    check(add_elements)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import add_elements\n\ndef check(add_elements):\n\n    # Check some simple cases\n    assert add_elements([1,-2,-3,41,57,76,87,88,99], 3) == -4\n    assert add_elements([111,121,3,4000,5,6], 2) == 0\n    assert add_elements([11,21,3,90,5,6,7,8,9], 4) == 125\n    assert add_elements([111,21,3,4000,5,6,7,8,9], 4) == 24, \"This prints if this assert fails 1 (good for debugging!)\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert add_elements([1], 1) == 1, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_add_elements():\n    check(add_elements)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/122",
+    "entry_point": "add_elements",
+    "bug_type": "missing logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

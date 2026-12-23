@@ -23,9 +23,11 @@ from .context import (
     RetrievedReference,
     context_input_json, context_json_fields,
 )
+from .context_pipeline import ModularContextStrategy, build_context_strategy
 from .context_strategies import (
     DEFAULT_CONTEXT_BUDGET, BudgetHistoryStrategy, ContextBudgetError,
-    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies, with_project_rules, with_retrieved_references,
+    ExtractiveHistorySummarizer, RecentTurnsStrategy, context_strategies,
+    with_project_rules, with_retrieved_references, with_turn_skills,
 )
 from .chat_commands import ChatInspection, handle_chat_command
 from .doctor import EMBEDDING_TIMEOUT, check_services
@@ -151,6 +153,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--memory-visibility", choices=("standard", "local-only"), help="设置记忆的模型可见范围。")
     parser.add_argument("--use-memory", action="store_true", help="将相关工作区记忆作为参考资料发送给所选模型。")
     parser.add_argument("--use-global-memory", action="store_true", help="与 --use-memory 一起检索全局记忆。")
+    parser.add_argument(
+        "--memory-matching",
+        choices=("hybrid", "semantic", "lexical"),
+        default="hybrid",
+        help="长期记忆检索方式：hybrid（默认，向量+词法混合，失败显式回退词法）、semantic、lexical。",
+    )
+    parser.add_argument("--memory-tools", action="store_true", help="向 Agent 注册 memory_search 与 memory_propose 工具。")
+    parser.add_argument("--memory-auto-extract", action="store_true", help="每轮回复后自动抽取候选长期记忆至待确认池。")
     parser.add_argument("--resolution-json", metavar="JSON",
                         help='人工核对结果，例如 {"content":"实际已创建","is_error":false}。')
     parser.add_argument("--python-tool", action="store_true",
@@ -203,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mcp-config",
         metavar="PATH",
-        help="启动一个或多个可信的 MCP stdio 服务。未在本地配置为只读的工具默认需要审批。",
+        help="启动或连接一个或多个可信的 MCP 服务（支持本地 stdio 与远程 Streamable HTTP）。未配置为只读的工具默认需要审批。",
     )
     parser.add_argument(
         "--skills-dir",
@@ -306,6 +316,24 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BYTES",
         help=f"budget 策略的输入 JSON 字节上限（默认 {DEFAULT_CONTEXT_BUDGET}）。",
     )
+    parser.add_argument(
+        "--history-turns",
+        type=int,
+        metavar="N",
+        help="覆盖保留的已完成历史回合数（0 表示不带历史）。",
+    )
+    parser.add_argument(
+        "--no-history-summary",
+        action="store_true",
+        default=None,
+        help="关闭旧历史摘要生成。",
+    )
+    parser.add_argument(
+        "--keep-recent-tools",
+        type=int,
+        metavar="K",
+        help="当轮仅保留最新 K 条完整工具结果，更早结果折叠为单行元数据（0 关闭衰减）。",
+    )
     parser.add_argument("--context-window", type=int, metavar="TOKENS",
                         help="启用请求预算；应与模型服务配置的窗口一致。")
     parser.add_argument("--reserve-output-tokens", type=int, metavar="TOKENS",
@@ -349,12 +377,27 @@ def read_prompt(prompt: str | None) -> str:
     return sys.stdin.readline().strip()
 
 
-def _select_strategy(name: str, max_bytes: int, summarizer: HistorySummarizer) -> ContextStrategy:
-    if name == "budget":
-        return BudgetHistoryStrategy(summarizer, max_bytes=max_bytes)
-    if name == DEFAULT_CONTEXT_STRATEGY:
-        return RecentTurnsStrategy(summarizer)
-    return context_strategies.create(name)
+def _select_strategy(
+    name: str,
+    max_bytes: int,
+    summarizer: HistorySummarizer,
+    *,
+    project_rules: str | None = None,
+    history_turns: int | None = None,
+    no_history_summary: bool = False,
+    keep_recent_tools: int | None = None,
+    watermark_bytes: int | None = None,
+) -> ContextStrategy:
+    return build_context_strategy(
+        name,
+        summarizer=summarizer,
+        max_bytes=max_bytes,
+        project_rules=project_rules,
+        history_turns=history_turns,
+        no_history_summary=no_history_summary,
+        keep_recent_tools=keep_recent_tools,
+        watermark_bytes=watermark_bytes,
+    )
 
 
 def _workspace_system_prompt(workspace: Workspace | None, *, file_tools: bool) -> str:
@@ -387,7 +430,13 @@ def _compare_contexts(
     prior_turns = sum(isinstance(message, UserMessage) for message in session.messages)
     reports = []
     for name in context_strategies.names:
-        strategy = with_project_rules(_select_strategy(name, max_bytes, summarizer), project_rules)
+        strategy = _select_strategy(
+            name, max_bytes, summarizer, project_rules=project_rules,
+            watermark_bytes=(
+                int(token_budget.input_limit * token_budget.bytes_per_token * 0.75)
+                if token_budget is not None else None
+            ),
+        )
         strategy = with_retrieved_references(strategy, references)
         row: dict[str, object] = {"strategy": name}
         try:
@@ -404,11 +453,14 @@ def _compare_contexts(
             omitted = context.history_summary.omitted_turns if context.history_summary else prior_turns - retained
             if token_budget is not None:
                 omitted += stats["dropped_turns"] if context.history_summary is not None else 0
+            meta = describe_context(context, messages)
             row.update(
                 input_bytes=len(context_input_json(context)),
                 retained_turns=retained,
                 summarized_turns=prior_turns - retained - omitted,
                 omitted_turns=omitted,
+                tool_results_folded=meta["tool_results_folded"],
+                history_tools_stripped=meta["history_tools_stripped"],
             )
             if include_context:
                 row["context"] = context
@@ -493,24 +545,26 @@ def reply_to_user(
         )
         references += retrieve(query)
     strategy = with_retrieved_references(strategy, references)
+    explicit_skills: tuple[Skill, ...] = ()
     active_skills: tuple[Skill, ...] = ()
     automatic_skills: tuple[Skill, ...] = ()
     if skill_catalog is not None:
-        active_skills = skill_catalog.select(skill_names)
+        explicit_skills = skill_catalog.select(skill_names)
+        active_skills = explicit_skills
         if auto_skills:
             query = prompt if prompt is not None else next(
                 message.content for message in reversed(session.messages) if isinstance(message, UserMessage)
             )
-            explicit_names = {skill.name for skill in active_skills}
+            explicit_names = {skill.name for skill in explicit_skills}
             selector = skill_selector or LexicalSkillSelector()
             automatic_skills = tuple(
                 skill for skill in selector.select(skill_catalog, query)
                 if skill.name not in explicit_names
             )
-            active_skills += automatic_skills
+            active_skills = explicit_skills + automatic_skills
     if skill_names:
         print(
-            f"[Skill] 显式启用：{', '.join(skill.name for skill in skill_catalog.select(skill_names))}",
+            f"[Skill] 显式启用：{', '.join(skill.name for skill in explicit_skills)}",
             file=sys.stderr,
             flush=True,
         )
@@ -523,6 +577,16 @@ def reply_to_user(
             file=sys.stderr,
             flush=True,
         )
+
+    if isinstance(strategy, ModularContextStrategy) and strategy.policy.stable_system_prompt:
+        effective_system_prompt = SkillCatalog.system_prompt(explicit_skills, base=system_prompt)
+        auto_blocks = tuple(
+            f'<skill name="{skill.name}">\n{skill.instructions}\n</skill>'
+            for skill in automatic_skills
+        )
+        strategy = with_turn_skills(strategy, auto_blocks)
+    else:
+        effective_system_prompt = SkillCatalog.system_prompt(active_skills, base=system_prompt)
 
     round_number = 0
     budget_stats: BudgetReport | None = None
@@ -604,8 +668,9 @@ def reply_to_user(
             name = fields["tool"] or "未知工具"
             status = "处理中" if event == "tool_start" else {
                 "ok": "完成", "error": "失败", "cancelled": "已取消", "blocked": "已拦截",
-                "denied": "权限拒绝", "approval_denied": "审批拒绝", "duplicate_skipped": "已跳过重复操作",
-            }[fields["status"]]
+                "denied": "权限拒绝", "approval_denied": "审批拒绝",
+                "duplicate_skipped": "已跳过重复操作", "repeated_blocked": "已抑制重复调用",
+            }.get(fields["status"], str(fields["status"]))
             print(f"[工具] {name} {status}", file=sys.stderr, flush=True)
 
     result = AgentLoop(
@@ -616,7 +681,7 @@ def reply_to_user(
         hooks=hooks,
         permissions=permissions,
         approve_tool=approve_tool,
-        system_prompt=SkillCatalog.system_prompt(active_skills, base=system_prompt),
+        system_prompt=effective_system_prompt,
         before_context=before_context,
     ).run(
         session,
@@ -665,6 +730,7 @@ def chat(
     token_budget: TokenBudget | None = None,
     inspection: ChatInspection | None = None,
     before_context: Callable[[], None] | None = None,
+    get_strategy: Callable[[], ContextStrategy] | None = None,
 ) -> int:
     interactive = sys.stdin.isatty()
     all_turns_completed = True
@@ -682,11 +748,12 @@ def chat(
                 if command_result == "exit":
                     return 0 if all_turns_completed else 1
                 continue
+            current_strategy = get_strategy() if get_strategy is not None else strategy
             with turn_usage.report():
                 result = reply_to_user(
                     session,
                     prompt,
-                    strategy=strategy,
+                    strategy=current_strategy,
                     show_context=show_context,
                     tools=tools,
                     max_rounds=max_rounds,
@@ -835,6 +902,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         parser.error("--memory-scope 适用于记忆管理。")
     if args.use_global_memory and not args.use_memory:
         parser.error("--use-global-memory 需要 --use-memory。")
+    if (args.memory_tools or args.memory_auto_extract) and args.workspace is None:
+        parser.error("--memory-tools 与 --memory-auto-extract 需要 --workspace。")
     if memory_admin and any((args.use_memory, args.retrieve_sessions, args.show_config, args.list_skills,
                              args.workspace_init, args.workspace_info, args.session is not None, args.stream,
                              args.auto_skills, args.skill_matching, args.skill_embedding_model,
@@ -882,7 +951,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     if args.summary_base_url is not None and args.summary_model is None:
         parser.error("--summary-base-url 需要 --summary-model。")
     if args.summary_model is not None and (
-        args.call_tool is not None or (not comparing and config.context_strategy == "full")
+        args.call_tool is not None
+        or (not comparing and (config.context_strategy in {"full", "dialogue_only", "tool_decay"} or args.no_history_summary))
     ):
         parser.error("--summary-model 适用于会生成摘要的策略或 --compare-context。")
 
@@ -1280,31 +1350,103 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
         return 2
 
     retrieve: RetrieveReferences | None = None
-    if args.retrieve_sessions:
-        assert workspace is not None
+    mem_store_v3 = None
+    global_mem_store_v3 = None
+    mem_retriever_v3 = None
+    mem_consolidator_v3 = None
+    mem_embed_provider = None
+    if args.use_memory or args.memory_tools or args.memory_auto_extract or args.retrieve_sessions:
+        from .memory_engine import (
+            DualTrackMemoryRetriever,
+            HybridMemoryRetriever,
+            MemoryConsolidator,
+            MemoryStoreV3,
+            MemoryVectorIndex,
+            SessionSummaryIndex,
+            register_memory_tools,
+        )
+
+        if workspace is not None:
+            mem_store_v3 = MemoryStoreV3.project(workspace.root)
+            mem_index_v3 = MemoryVectorIndex(workspace.root / ".harness" / "memory_index.sqlite3")
+        else:
+            mem_index_v3 = None
+        if args.use_global_memory:
+            global_mem_store_v3 = MemoryStoreV3.global_store()
+        if args.memory_matching in {"hybrid", "semantic"} and config.provider != "fake":
+            try:
+                mem_embed_provider = embedding_provider or OllamaEmbeddingProvider(
+                    model=embedding_model, base_url=embedding_url,
+                )
+            except ValueError:
+                mem_embed_provider = None
+        mem_retriever_v3 = HybridMemoryRetriever(
+            provider=mem_embed_provider,
+            model_name=embedding_model,
+            index=mem_index_v3,
+            mode=args.memory_matching,
+            on_fallback=lambda reason: print(f"[记忆] 本地语义检索不可用，已回退至词法模式：{reason}", file=sys.stderr),
+        )
+        mem_consolidator_v3 = MemoryConsolidator(
+            provider=mem_embed_provider,
+            model_name=embedding_model,
+            index=mem_index_v3,
+        )
+        if args.memory_tools and mem_store_v3 is not None:
+            register_memory_tools(
+                registry,
+                project_store=mem_store_v3,
+                global_store=global_mem_store_v3,
+                retriever=mem_retriever_v3,
+                consolidator=mem_consolidator_v3,
+                allow_local=allow_local_memory,
+            )
+
+    if args.retrieve_sessions or args.use_memory:
+        session_idx = (
+            SessionSummaryIndex(workspace.root / ".harness" / "session_index.sqlite3")
+            if args.retrieve_sessions and workspace is not None
+            else None
+        )
+        dual_retriever = DualTrackMemoryRetriever(
+            memory_retriever=mem_retriever_v3 if args.use_memory else None,
+            project_store=mem_store_v3 if args.use_memory else None,
+            global_store=global_mem_store_v3 if args.use_memory else None,
+            session_index=session_idx,
+            session_dir=workspace.session_dir if args.retrieve_sessions and workspace is not None else None,
+            embedding_provider=mem_embed_provider,
+            embedding_model=embedding_model,
+            relative_score_ratio=0.72,
+            chronological_sessions=True,
+        )
+
         def mark_local_reference() -> None:
             session.local_only = True
 
-        retrieve = partial(retrieve_references, workspace.session_dir, current_session=session_path,
-                           allow_local=allow_local_memory, on_local_reference=mark_local_reference)
-    if args.use_memory:
-        assert project_memory is not None
-        session_retrieve = retrieve
-
-        def with_memory(prompt: str) -> tuple[RetrievedReference, ...]:
+        def dual_retrieve(prompt: str) -> tuple[RetrievedReference, ...]:
             try:
-                matches = retrieve_memory(prompt, project_memory, global_memory, allow_local=allow_local_memory)
+                res = dual_retriever.retrieve(
+                    prompt,
+                    current_session=session_path,
+                    allow_local=allow_local_memory,
+                    on_local_reference=mark_local_reference,
+                )
             except (OSError, ValueError) as exc:
                 raise MemoryReadError(f"记忆读取失败：{exc}") from exc
-            if matches.conflicts:
-                print(f"[记忆] {matches.conflicts} 条相关的全局记忆被同键项目记忆覆盖。", file=sys.stderr)
-            if matches.withheld:
-                print(f"[记忆] 已过滤 {matches.withheld} 条匹配到键的仅本地记忆。", file=sys.stderr)
-            if matches.local_only:
-                session.local_only = True
-            return matches.references + (session_retrieve(prompt) if session_retrieve is not None else ())
+            if res.memory_result is not None:
+                if res.memory_result.conflicts:
+                    print(
+                        f"[记忆] {res.memory_result.conflicts} 条相关的全局记忆被同键项目记忆覆盖。",
+                        file=sys.stderr,
+                    )
+                if res.memory_result.withheld:
+                    print(
+                        f"[记忆] 已过滤 {res.memory_result.withheld} 条匹配到键的仅本地记忆。",
+                        file=sys.stderr,
+                    )
+            return res.references
 
-        retrieve = with_memory
+        retrieve = dual_retrieve
 
     if comparing:
         try:
@@ -1324,7 +1466,23 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             return 1
         return 0
 
-    strategy = with_project_rules(_select_strategy(config.context_strategy, max_bytes, summarizer), project_rules)
+    watermark_bytes = (
+        int(token_budget.input_limit * token_budget.bytes_per_token * 0.75)
+        if token_budget is not None else None
+    )
+    strategy_holder: list[ContextStrategy] = [
+        _select_strategy(
+            config.context_strategy,
+            max_bytes,
+            summarizer,
+            project_rules=project_rules,
+            history_turns=args.history_turns,
+            no_history_summary=bool(args.no_history_summary),
+            keep_recent_tools=args.keep_recent_tools,
+            watermark_bytes=watermark_bytes,
+        )
+    ]
+    strategy = strategy_holder[0]
     output_limit = token_budget.output if token_budget is not None else None
     model: Model
     if config.provider == "deepseek":
@@ -1347,8 +1505,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             def on_mcp_status(status: MCPServiceStatus) -> None:
                 if run_log is not None:
                     run_log.session_event(
-                        session.id, "mcp_status", service=status.name, prefix=status.prefix,
-                        status=status.status, tool_count=status.tool_count,
+                        session.id, "mcp_status", service=status.name, transport=status.transport,
+                        prefix=status.prefix, status=status.status, tool_count=status.tool_count,
                         capabilities=list(status.capabilities), stage=status.stage,
                         error_type=status.error_type, restart_count=status.restart_count,
                         health=status.health, latency_ms=status.latency_ms, restart_blocked=status.restart_blocked,
@@ -1357,6 +1515,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
             mcp_manager = MCPServerManager.load(
                 mcp_config, warn=lambda message: print(f"[MCP] {message}", file=sys.stderr),
             )
+            if run_log is not None:
+                run_log.add_secrets(mcp_manager.secret_values())
             resources.callback(mcp_manager.close)
             registered = mcp_manager.connect_and_register(registry, on_status=on_mcp_status,
                                                           allow_unavailable=args.chat)
@@ -1404,9 +1564,64 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
     try:
         end_reason = "error"
         if args.chat:
+            chat_inspection = ChatInspection(
+                session=session, tools=registry, provider=config.provider, model=config.model or "fake",
+                strategy=strategy_holder[0].name, max_rounds=config.max_rounds, token_budget=token_budget,
+                context_budget_bytes=max_bytes if config.context_strategy == "budget" else None,
+                workspace_root=workspace.root if workspace is not None else None,
+                session_path=session_path, permissions=permissions, skill_catalog=skill_catalog,
+                explicit_skills=skill_names,
+                skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
+                mcp_statuses=mcp_manager.statuses if mcp_manager is not None else None,
+                mcp_check=mcp_manager.check_health if mcp_manager is not None else None,
+                mcp_restart=mcp_manager.restart if mcp_manager is not None else None,
+                memory_store=mem_store_v3,
+                global_memory_store=global_mem_store_v3,
+                memory_retriever=mem_retriever_v3,
+                memory_consolidator=mem_consolidator_v3,
+                allow_local_memory=allow_local_memory,
+            )
+
+            def _switch_chat_strategy(target_name: str) -> str:
+                if target_name not in context_strategies.names:
+                    options = ", ".join(context_strategies.names)
+                    raise ValueError(f"未知上下文策略 {target_name!r}；可用策略：{options}。")
+                new_strategy = _select_strategy(
+                    target_name,
+                    max_bytes,
+                    summarizer,
+                    project_rules=project_rules,
+                    history_turns=args.history_turns,
+                    no_history_summary=bool(args.no_history_summary),
+                    keep_recent_tools=args.keep_recent_tools,
+                    watermark_bytes=watermark_bytes,
+                )
+                strategy_holder[0] = new_strategy
+                chat_inspection.strategy = new_strategy.name
+                return f"已切换上下文策略为：{new_strategy.name}（下一轮生效，原始会话历史保持无损）。"
+
+            def _compact_chat_context() -> str:
+                current = strategy_holder[0]
+                if isinstance(current, ModularContextStrategy) and current.request_compact():
+                    return "已安排在下一轮发送前执行一次冻结归档（cache_friendly checkpoint）。"
+                return f"当前策略 {current.name!r} 不使用冻结归档锚点；可先执行 `/context mode cache_friendly`。"
+
+            def _chat_cache_status() -> dict[str, int] | None:
+                current = strategy_holder[0]
+                if isinstance(current, ModularContextStrategy) and current.checkpoint_state is not None:
+                    return {
+                        "compacted_until_turn": current.checkpoint_state.compacted_until_turn,
+                        "compaction_count": current.checkpoint_state.compaction_count,
+                    }
+                return None
+
+            chat_inspection.switch_strategy = _switch_chat_strategy
+            chat_inspection.compact_context = _compact_chat_context
+            chat_inspection.cache_status = _chat_cache_status
+
             code = chat(
                 session,
-                strategy=strategy,
+                strategy=strategy_holder[0],
                 show_context=args.show_context,
                 tools=registry,
                 max_rounds=config.max_rounds,
@@ -1427,18 +1642,8 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 retrieve=retrieve,
                 token_budget=token_budget,
                 before_context=mcp_manager.refresh_tools if mcp_manager is not None else None,
-                inspection=ChatInspection(
-                    session=session, tools=registry, provider=config.provider, model=config.model or "fake",
-                    strategy=strategy.name, max_rounds=config.max_rounds, token_budget=token_budget,
-                    context_budget_bytes=max_bytes if config.context_strategy == "budget" else None,
-                    workspace_root=workspace.root if workspace is not None else None,
-                    session_path=session_path, permissions=permissions, skill_catalog=skill_catalog,
-                    explicit_skills=skill_names,
-                    skill_matching=(args.skill_matching or "semantic") if args.auto_skills else None,
-                    mcp_statuses=mcp_manager.statuses if mcp_manager is not None else None,
-                    mcp_check=mcp_manager.check_health if mcp_manager is not None else None,
-                    mcp_restart=mcp_manager.restart if mcp_manager is not None else None,
-                ),
+                inspection=chat_inspection,
+                get_strategy=lambda: strategy_holder[0],
             )
             end_reason = "max_rounds" if session_path is not None and code == 1 else "eof"
             return code
@@ -1472,6 +1677,22 @@ def _main(argv: list[str] | None, resources: ExitStack) -> int:
                 token_budget=token_budget,
                 before_context=mcp_manager.refresh_tools if mcp_manager is not None else None,
             )
+        if args.memory_auto_extract and mem_store_v3 is not None and mem_consolidator_v3 is not None and result.completed and result.final_message is not None:
+            from .memory_engine import MemoryExtractor
+
+            extractor = MemoryExtractor(model)
+            extracted = extractor.extract(
+                user_prompt=prompt or "",
+                assistant_reply=result.final_message.content,
+                local_only=session.local_only,
+            )
+            saved = 0
+            for cand in extracted:
+                decision = mem_consolidator_v3.consolidate(mem_store_v3, cand, target_status="pending")
+                if decision.action != "NOOP":
+                    saved += 1
+            if saved:
+                print(f"[记忆] 已自动抽取 {saved} 条候选记忆至待确认池（可用 /memory pending 查看）。", file=sys.stderr)
         end_reason = result.stop_reason
         return 0 if result.completed else 1
     except KeyboardInterrupt:

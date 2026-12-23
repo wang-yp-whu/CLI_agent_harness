@@ -79,3 +79,25 @@ workspace=$(mktemp -d)
 输入 `请创建 note.txt，内容为 hello harness。`，核对预览后确认写入。再输入 `请读取 note.txt 并告诉我内容。`。在同一终端重跑上面的聊天命令会加载已保存的会话。回合中断时，可将命令末尾的 `--chat` 换成 `--resume`，使用相同工作区和会话继续该回合。如果 CLI 提示有调用的执行结果未知，先按提示核对外部状态，再恢复。
 
 如果模型或端口和预期不一致，使用相同的 `--config` 并加上 `--show-config` 查看生效设置和来源。查看完整参数可运行 `./scripts/run-harness --help`。
+
+## 连接远程 MCP 服务（以 GitHub 为例）
+
+`--mcp-config` 同时支持本地 `stdio` 服务与远程 **Streamable HTTP** 服务，且允许在同一个 `servers` 数组中混配。远程服务要求使用 `https://`（仅本机环回地址允许 `http://`），鉴权 Token 通过 `auth_env` 或 `header_env` 从环境变量注入，不写入配置文件。
+
+以 GitHub 官方远程 MCP Server 为例，参考模板位于 `examples/config/mcp-github.json`（默认使用只读端点 `/mcp/readonly` 并启用 `repos,issues,pull_requests` 工具集）。先在当前终端设置 GitHub Personal Access Token（PAT）：
+
+```bash
+printf 'GitHub MCP PAT: '
+read -rs GITHUB_MCP_PAT
+printf '\n'
+export GITHUB_MCP_PAT
+```
+
+然后启动聊天并加载该 MCP 配置（使用本地 Ollama 时将 `deepseek.json` 换成 `ollama.json`）：
+
+```bash
+./scripts/run-harness --config examples/config/deepseek.json \
+  --mcp-config examples/config/mcp-github.json --chat
+```
+
+进入聊天后可用 `/mcp` 查看服务状态与已加载工具数、`/mcp check github` 探测延迟、`/mcp restart github` 在断连后手动重连。如需开启写入类 GitHub 工具，可将配置中的 `url` 改为 `https://api.githubcopilot.com/mcp/` 并移除 `X-MCP-Readonly` 与 `default_tool_effect`（未声明为 `read_only` 的工具默认需要人工审批）。用完后可运行 `unset GITHUB_MCP_PAT` 清除环境变量。

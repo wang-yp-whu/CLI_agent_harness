@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_008",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "easy",
+  "split": "probe",
+  "prompt": "工作区中的 `solution.py` 包含函数 `sum_product`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：For a given list of integers, return a tuple consisting of a sum and a product of all the integers in a list. Empty sum should be equal to 0 and empty product should be equal to 1.",
+  "files": {
+    "solution.py": "from typing import List, Tuple\n\n\ndef sum_product(numbers: List[int]) -> Tuple[int, int]:\n    \"\"\"\n    For a given list of integers, return a tuple consisting of a sum and a product of all the integers in a list.\n    Empty sum should be equal to 0 and empty product should be equal to 1.\n    >>> sum_product([])\n    (0, 1)\n    >>> sum_product([1, 2, 3, 4])\n    (10, 24)\n    \"\"\"\n    sum_value = 0\n    prod_value = 0\n\n    for n in numbers:\n        sum_value += n\n        prod_value *= n\n    return sum_value, prod_value\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import sum_product\n\ndef check(sum_product):\n    assert sum_product([]) == (0, 1)\n    assert sum_product([1, 2,3,4]) == (10, 24)\n\ndef test_sum_product():\n    check(sum_product)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import sum_product\n\ndef check(sum_product):\n    assert sum_product([]) == (0, 1)\n    assert sum_product([1, 1, 1]) == (3, 1)\n    assert sum_product([100, 0]) == (100, 0)\n    assert sum_product([3, 5, 7]) == (3 + 5 + 7, 3 * 5 * 7)\n    assert sum_product([10]) == (10, 10)\n\ndef test_sum_product():\n    check(sum_product)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/8",
+    "entry_point": "sum_product",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

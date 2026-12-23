@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_074",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `total_match`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Write a function that accepts two lists of strings and returns the list that has total number of chars in the all strings of the list less than the other list.",
+  "files": {
+    "solution.py": "def total_match(lst1, lst2):\n    \"\"\"\n    Write a function that accepts two lists of strings and returns the list that has\n    total number of chars in the all strings of the list less than the other list.\n    if the two lists have the same number of chars, return the first list.\n    Examples\n    total_match([], []) ➞ []\n    total_match(['hi', 'admin'], ['hI', 'Hi']) ➞ ['hI', 'Hi']\n    total_match(['hi', 'admin'], ['hi', 'hi', 'admin', 'project']) ➞ ['hi', 'admin']\n    total_match(['hi', 'admin'], ['hI', 'hi', 'hi']) ➞ ['hI', 'hi', 'hi']\n    total_match(['4'], ['1', '2', '3', '4', '5']) ➞ ['4']\n    \"\"\"\n    l1 = 0\n    for st in lst1:\n        l1 += len(st)\n    \n    l2 = 0\n    for st in lst2:\n        l2 += len(st)\n    \n    if l1 <= l2:\n        return lst2\n    else:\n        return lst1\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import total_match\n\ndef check(total_match):\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert total_match([], []) == []\n    assert total_match(['hi', 'admin'], ['hi', 'hi', 'admin', 'project']) == ['hi', 'admin']\n    assert total_match(['4'], ['1', '2', '3', '4', '5']) == ['4']\n    assert total_match(['hi', 'admin'], ['hI', 'Hi']) == ['hI', 'Hi']\n    assert total_match(['hi', 'admin'], ['hI', 'hi', 'hi']) == ['hI', 'hi', 'hi']\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_total_match():\n    check(total_match)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import total_match\n\ndef check(total_match):\n\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert total_match([], []) == []\n    assert total_match(['hi', 'admin'], ['hi', 'hi']) == ['hi', 'hi']\n    assert total_match(['hi', 'admin'], ['hi', 'hi', 'admin', 'project']) == ['hi', 'admin']\n    assert total_match(['4'], ['1', '2', '3', '4', '5']) == ['4']\n    assert total_match(['hi', 'admin'], ['hI', 'Hi']) == ['hI', 'Hi']\n    assert total_match(['hi', 'admin'], ['hI', 'hi', 'hi']) == ['hI', 'hi', 'hi']\n    assert total_match(['hi', 'admin'], ['hI', 'hi', 'hii']) == ['hi', 'admin']\n\n\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n    assert total_match([], ['this']) == []\n    assert total_match(['this'], []) == []\n\ndef test_total_match():\n    check(total_match)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/74",
+    "entry_point": "total_match",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

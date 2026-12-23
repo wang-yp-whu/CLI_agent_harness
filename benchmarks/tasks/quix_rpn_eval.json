@@ -1,0 +1,24 @@
+{
+  "task_id": "quix_rpn_eval",
+  "source": "jkoppel/QuixBugs",
+  "category": "algorithm_debug",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `rpn_eval.py` 实现了经典算法 `rpn_eval`，但存在隐藏的代码缺陷。\n请阅读 `rpn_eval.py` 和公开测试 `test_public.py`，定位并修复 `rpn_eval.py` 中的缺陷（注意边界条件与终止条件，不要修改测试文件），然后调用 `run_tests` 验证通过。",
+  "files": {
+    "rpn_eval.py": "\ndef rpn_eval(tokens):\n    def op(symbol, a, b):\n        return {\n            '+': lambda a, b: a + b,\n            '-': lambda a, b: a - b,\n            '*': lambda a, b: a * b,\n            '/': lambda a, b: a / b\n        }[symbol](a, b)\n\n    stack = []\n\n    for token in tokens:\n        if isinstance(token, float):\n            stack.append(token)\n        else:\n            a = stack.pop()\n            b = stack.pop()\n            stack.append(\n                op(token, a, b)\n            )\n\n    return stack.pop()\n\n\n\n\"\"\"\nReverse Polish Notation\n\nFour-function calculator with input given in Reverse Polish Notation (RPN).\n\nInput:\n    A list of values and operators encoded as floats and strings\n\nPrecondition:\n    all(\n        isinstance(token, float) or token in ('+', '-', '*', '/') for token in tokens\n    )\n\nExample:\n    >>> rpn_eval([3.0, 5.0, '+', 2.0, '/'])\n    4.0\n\"\"\"\n"
+  },
+  "public_tests": {
+    "test_public.py": "import json\nimport pytest\nfrom rpn_eval import rpn_eval\n\nCASES = json.loads('[[[[3.0, 5.0, \"+\", 2.0, \"/\"]], 4.0], [[[2.0, 2.0, \"+\"]], 4.0]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_rpn_eval(args, expected):\n    assert rpn_eval(*args) == expected\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "import json\nimport pytest\nfrom rpn_eval import rpn_eval\n\nCASES = json.loads('[[[[3.0, 5.0, \"+\", 2.0, \"/\"]], 4.0], [[[2.0, 2.0, \"+\"]], 4.0], [[[7.0, 4.0, \"+\", 3.0, \"-\"]], 8.0], [[[1.0, 2.0, \"*\", 3.0, 4.0, \"*\", \"+\"]], 14.0], [[[5.0, 9.0, 2.0, \"*\", \"+\"]], 23.0], [[[5.0, 1.0, 2.0, \"+\", 4.0, \"*\", \"+\", 3.0, \"-\"]], 14.0]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_rpn_eval(args, expected):\n    assert rpn_eval(*args) == expected\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 8,
+  "metadata": {
+    "original_task_id": "rpn_eval",
+    "total_testcases": 6,
+    "public_testcases": 2
+  }
+}

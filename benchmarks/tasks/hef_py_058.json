@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_058",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "easy",
+  "split": "probe",
+  "prompt": "工作区中的 `solution.py` 包含函数 `common`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Return sorted unique common elements for two lists. [1, 5, 653]",
+  "files": {
+    "solution.py": "def common(l1: list, l2: list):\n    \"\"\"\n    Return sorted unique common elements for two lists.\n    >>> common([1, 4, 3, 34, 653, 2, 5], [5, 7, 1, 5, 9, 653, 121])\n    [1, 5, 653]\n    >>> common([5, 3, 2, 8], [3, 2])\n    [2, 3]\n    \"\"\"\n    ret = set()\n    for e1 in l1:\n        for e2 in l2:\n            ret.add(e1)\n    return sorted(list(ret))\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import common\n\ndef check(common):\n    assert common([1, 4, 3, 34, 653, 2, 5], [5, 7, 1, 5, 9, 653, 121]) == [1, 5, 653]\n    assert common([5, 3, 2, 8], [3, 2]) == [2, 3]\n\ndef test_common():\n    check(common)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import common\n\ndef check(common):\n    assert common([1, 4, 3, 34, 653, 2, 5], [5, 7, 1, 5, 9, 653, 121]) == [1, 5, 653]\n    assert common([5, 3, 2, 8], [3, 2]) == [2, 3]\n    assert common([4, 3, 2, 8], [3, 2, 4]) == [2, 3, 4]\n    assert common([4, 3, 2, 8], []) == []\n\ndef test_common():\n    check(common)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/58",
+    "entry_point": "common",
+    "bug_type": "missing logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

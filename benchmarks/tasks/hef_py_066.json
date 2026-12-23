@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_066",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `digitSum`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Task Write a function that takes a string as input and returns the sum of the upper characters only'",
+  "files": {
+    "solution.py": "def digitSum(s):\n    \"\"\"\n    Task\n    Write a function that takes a string as input and returns the sum of the upper characters only'\n    ASCII codes.\n    Examples:\n    digitSum(\"\") => 0\n    digitSum(\"abAB\") => 131\n    digitSum(\"abcCd\") => 67\n    digitSum(\"helloE\") => 69\n    digitSum(\"woArBld\") => 131\n    digitSum(\"aAaaaXa\") => 153\n    \"\"\"\n    if s == \"\": return 0\n    return sum(ord(char) if char.islower() else 0 for char in s)\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import digitSum\n\ndef check(digitSum):\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert digitSum(\"\") == 0, \"Error\"\n    assert digitSum(\"abAB\") == 131, \"Error\"\n    assert digitSum(\"abcCd\") == 67, \"Error\"\n    assert digitSum(\"helloE\") == 69, \"Error\"\n    assert digitSum(\"woArBld\") == 131, \"Error\"\n    assert digitSum(\"aAaaaXa\") == 153, \"Error\"\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_digitSum():\n    check(digitSum)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import digitSum\n\ndef check(digitSum):\n\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert digitSum(\"\") == 0, \"Error\"\n    assert digitSum(\"abAB\") == 131, \"Error\"\n    assert digitSum(\"abcCd\") == 67, \"Error\"\n    assert digitSum(\"helloE\") == 69, \"Error\"\n    assert digitSum(\"woArBld\") == 131, \"Error\"\n    assert digitSum(\"aAaaaXa\") == 153, \"Error\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n    assert digitSum(\" How are yOu?\") == 151, \"Error\"\n    assert digitSum(\"You arE Very Smart\") == 327, \"Error\"\n\ndef test_digitSum():\n    check(digitSum)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/66",
+    "entry_point": "digitSum",
+    "bug_type": "function misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

@@ -178,12 +178,26 @@ class ToolRegistry:
     def _validate_schema(cls, schema: object, *, path: str) -> None:
         if not isinstance(schema, dict):
             raise ValueError(f"{path} 必须是 JSON object。")
-        value_type = schema.get("type")
-        if not isinstance(value_type, str) or value_type not in _JSON_TYPES:
-            raise ValueError(f"{path}.type 必须是支持的 JSON 类型。")
         if "enum" in schema and not isinstance(schema["enum"], list):
             raise ValueError(f"{path}.enum 必须是数组。")
-        if value_type == "object":
+        for keyword in ("anyOf", "oneOf"):
+            if keyword in schema:
+                branches = schema[keyword]
+                if not isinstance(branches, list) or not branches:
+                    raise ValueError(f"{path}.{keyword} 必须是非空数组。")
+                for index, branch in enumerate(branches):
+                    cls._validate_schema(branch, path=f"{path}.{keyword}[{index}]")
+        types: tuple[str, ...] = ()
+        if "type" in schema:
+            value_type = schema["type"]
+            if isinstance(value_type, str) and value_type in _JSON_TYPES:
+                types = (value_type,)
+            elif (isinstance(value_type, list) and value_type
+                  and all(isinstance(item, str) and item in _JSON_TYPES for item in value_type)):
+                types = tuple(value_type)
+            else:
+                raise ValueError(f"{path}.type 必须是支持的 JSON 类型。")
+        if "object" in types or (not types and schema.keys() & {"properties", "required", "additionalProperties"}):
             properties = schema.get("properties", {})
             if not isinstance(properties, dict):
                 raise ValueError(f"{path}.properties 必须是 object。")
@@ -192,12 +206,15 @@ class ToolRegistry:
                 raise ValueError(f"{path}.required 必须是字符串数组。")
             if any(name not in properties for name in required):
                 raise ValueError(f"{path}.required 中的字段必须定义在 properties 中。")
-            if not isinstance(schema.get("additionalProperties", True), bool):
-                raise ValueError(f"{path}.additionalProperties 必须是 boolean。")
+            additional = schema.get("additionalProperties", True)
+            if isinstance(additional, dict):
+                cls._validate_schema(additional, path=f"{path}.additionalProperties")
+            elif not isinstance(additional, bool):
+                raise ValueError(f"{path}.additionalProperties 必须是 boolean 或 schema object。")
             for name, child in properties.items():
                 cls._validate_schema(child, path=f"{path}.properties.{name}")
-        elif value_type == "array":
-            cls._validate_schema(schema.get("items"), path=f"{path}.items")
+        if "array" in types and "items" in schema and schema["items"] is not None:
+            cls._validate_schema(schema["items"], path=f"{path}.items")
 
     @classmethod
     def _validate_arguments(cls, schema: dict[str, JSONValue], arguments: object) -> None:
@@ -226,10 +243,9 @@ class ToolRegistry:
             return
         raise ValueError(f"{path} 包含非 JSON 类型：{type(value).__name__}。")
 
-    @classmethod
-    def _validate_value(cls, schema: dict[str, JSONValue], value: object, *, path: str) -> None:
-        value_type = schema["type"]
-        matches = {
+    @staticmethod
+    def _matches_type(value_type: str, value: object) -> bool:
+        return {
             "null": value is None,
             "boolean": isinstance(value, bool),
             "integer": isinstance(value, int) and not isinstance(value, bool),
@@ -238,25 +254,51 @@ class ToolRegistry:
             "object": isinstance(value, dict),
             "array": isinstance(value, list),
         }[value_type]
-        if not matches:
-            raise ValueError(f"{path} 必须是 {value_type}，实际收到 {type(value).__name__}。")
+
+    @classmethod
+    def _validate_value(cls, schema: dict[str, JSONValue], value: object, *, path: str) -> None:
+        raw_type = schema.get("type")
+        if raw_type is not None:
+            allowed_types = (raw_type,) if isinstance(raw_type, str) else tuple(raw_type)
+            if not any(cls._matches_type(item, value) for item in allowed_types):
+                expected = " 或 ".join(allowed_types)
+                raise ValueError(f"{path} 必须是 {expected}，实际收到 {type(value).__name__}。")
         if "enum" in schema and value not in schema["enum"]:
             choices = ", ".join(repr(choice) for choice in schema["enum"])
             raise ValueError(f"{path} 必须是以下值之一：{choices}。")
+        for keyword in ("anyOf", "oneOf"):
+            if keyword in schema:
+                matched = False
+                for branch in schema[keyword]:
+                    try:
+                        cls._validate_value(branch, value, path=path)
+                    except ValueError:
+                        continue
+                    matched = True
+                    break
+                if not matched:
+                    raise ValueError(f"{path} 不满足 {keyword} 规定的任意候选类型。")
 
-        if value_type == "object":
+        if isinstance(value, dict) and (
+            raw_type == "object"
+            or (isinstance(raw_type, list) and "object" in raw_type)
+            or (raw_type is None and schema.keys() & {"properties", "required", "additionalProperties"})
+        ):
             properties = schema.get("properties", {})
             required = schema.get("required", [])
             missing = [name for name in required if name not in value]
             if missing:
                 raise ValueError(f"缺少必需参数：{', '.join(missing)}。")
+            additional = schema.get("additionalProperties", True)
             for name in value.keys() - properties.keys():
-                if schema.get("additionalProperties", True) is False:
+                if additional is False:
                     raise ValueError(f"不接受未知参数：{name}。")
+                if isinstance(additional, dict):
+                    cls._validate_value(additional, value[name], path=f"参数 {name}")
             for name, child_schema in properties.items():
                 if name in value:
                     cls._validate_value(child_schema, value[name], path=f"参数 {name}")
-        elif value_type == "array":
+        elif isinstance(value, list) and isinstance(schema.get("items"), dict):
             for index, item in enumerate(value):
                 cls._validate_value(schema["items"], item, path=f"{path}[{index}]")
 

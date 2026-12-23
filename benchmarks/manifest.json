@@ -1,0 +1,677 @@
+{
+  "version": 1,
+  "seed": 42,
+  "sources": [
+    "bigcode/humanevalpack",
+    "jkoppel/QuixBugs"
+  ],
+  "total_tasks": 80,
+  "split_counts": {
+    "evolution": {
+      "missing_or_excess_logic": 8,
+      "operator_and_boundary": 8,
+      "variable_and_call_fix": 8,
+      "algorithm_debug": 8
+    },
+    "probe": {
+      "missing_or_excess_logic": 3,
+      "operator_and_boundary": 3,
+      "variable_and_call_fix": 3,
+      "algorithm_debug": 3
+    },
+    "regression": {
+      "missing_or_excess_logic": 3,
+      "operator_and_boundary": 3,
+      "variable_and_call_fix": 3,
+      "algorithm_debug": 3
+    },
+    "held_out": {
+      "missing_or_excess_logic": 6,
+      "operator_and_boundary": 6,
+      "variable_and_call_fix": 6,
+      "algorithm_debug": 6
+    }
+  },
+  "tasks": [
+    {
+      "task_id": "hef_py_104",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_104.json"
+    },
+    {
+      "task_id": "hef_py_054",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_054.json"
+    },
+    {
+      "task_id": "hef_py_128",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_128.json"
+    },
+    {
+      "task_id": "hef_py_002",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_002.json"
+    },
+    {
+      "task_id": "hef_py_161",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_161.json"
+    },
+    {
+      "task_id": "hef_py_097",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_097.json"
+    },
+    {
+      "task_id": "hef_py_010",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_010.json"
+    },
+    {
+      "task_id": "hef_py_137",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_137.json"
+    },
+    {
+      "task_id": "hef_py_149",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "probe",
+      "path": "tasks/hef_py_149.json"
+    },
+    {
+      "task_id": "hef_py_152",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "probe",
+      "path": "tasks/hef_py_152.json"
+    },
+    {
+      "task_id": "hef_py_058",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "probe",
+      "path": "tasks/hef_py_058.json"
+    },
+    {
+      "task_id": "hef_py_157",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "regression",
+      "path": "tasks/hef_py_157.json"
+    },
+    {
+      "task_id": "hef_py_113",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "regression",
+      "path": "tasks/hef_py_113.json"
+    },
+    {
+      "task_id": "hef_py_122",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "regression",
+      "path": "tasks/hef_py_122.json"
+    },
+    {
+      "task_id": "hef_py_016",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_016.json"
+    },
+    {
+      "task_id": "hef_py_093",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_093.json"
+    },
+    {
+      "task_id": "hef_py_105",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_105.json"
+    },
+    {
+      "task_id": "hef_py_147",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_147.json"
+    },
+    {
+      "task_id": "hef_py_055",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_055.json"
+    },
+    {
+      "task_id": "hef_py_144",
+      "source": "bigcode/humanevalpack",
+      "category": "missing_or_excess_logic",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_144.json"
+    },
+    {
+      "task_id": "hef_py_003",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_003.json"
+    },
+    {
+      "task_id": "hef_py_025",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_025.json"
+    },
+    {
+      "task_id": "hef_py_089",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_089.json"
+    },
+    {
+      "task_id": "hef_py_015",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_015.json"
+    },
+    {
+      "task_id": "hef_py_082",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_082.json"
+    },
+    {
+      "task_id": "hef_py_107",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_107.json"
+    },
+    {
+      "task_id": "hef_py_045",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_045.json"
+    },
+    {
+      "task_id": "hef_py_046",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_046.json"
+    },
+    {
+      "task_id": "hef_py_063",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "probe",
+      "path": "tasks/hef_py_063.json"
+    },
+    {
+      "task_id": "hef_py_094",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "probe",
+      "path": "tasks/hef_py_094.json"
+    },
+    {
+      "task_id": "hef_py_008",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "probe",
+      "path": "tasks/hef_py_008.json"
+    },
+    {
+      "task_id": "hef_py_061",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "regression",
+      "path": "tasks/hef_py_061.json"
+    },
+    {
+      "task_id": "hef_py_062",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "regression",
+      "path": "tasks/hef_py_062.json"
+    },
+    {
+      "task_id": "hef_py_078",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "regression",
+      "path": "tasks/hef_py_078.json"
+    },
+    {
+      "task_id": "hef_py_042",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_042.json"
+    },
+    {
+      "task_id": "hef_py_117",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_117.json"
+    },
+    {
+      "task_id": "hef_py_031",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_031.json"
+    },
+    {
+      "task_id": "hef_py_101",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_101.json"
+    },
+    {
+      "task_id": "hef_py_163",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_163.json"
+    },
+    {
+      "task_id": "hef_py_111",
+      "source": "bigcode/humanevalpack",
+      "category": "operator_and_boundary",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_111.json"
+    },
+    {
+      "task_id": "hef_py_162",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_162.json"
+    },
+    {
+      "task_id": "hef_py_006",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_006.json"
+    },
+    {
+      "task_id": "hef_py_066",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_066.json"
+    },
+    {
+      "task_id": "hef_py_022",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_022.json"
+    },
+    {
+      "task_id": "hef_py_074",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/hef_py_074.json"
+    },
+    {
+      "task_id": "hef_py_065",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_065.json"
+    },
+    {
+      "task_id": "hef_py_007",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/hef_py_007.json"
+    },
+    {
+      "task_id": "hef_py_059",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/hef_py_059.json"
+    },
+    {
+      "task_id": "hef_py_102",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "probe",
+      "path": "tasks/hef_py_102.json"
+    },
+    {
+      "task_id": "hef_py_124",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "probe",
+      "path": "tasks/hef_py_124.json"
+    },
+    {
+      "task_id": "hef_py_004",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "probe",
+      "path": "tasks/hef_py_004.json"
+    },
+    {
+      "task_id": "hef_py_076",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "regression",
+      "path": "tasks/hef_py_076.json"
+    },
+    {
+      "task_id": "hef_py_029",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "regression",
+      "path": "tasks/hef_py_029.json"
+    },
+    {
+      "task_id": "hef_py_110",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "regression",
+      "path": "tasks/hef_py_110.json"
+    },
+    {
+      "task_id": "hef_py_013",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_013.json"
+    },
+    {
+      "task_id": "hef_py_073",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_073.json"
+    },
+    {
+      "task_id": "hef_py_116",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_116.json"
+    },
+    {
+      "task_id": "hef_py_096",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/hef_py_096.json"
+    },
+    {
+      "task_id": "hef_py_027",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/hef_py_027.json"
+    },
+    {
+      "task_id": "hef_py_099",
+      "source": "bigcode/humanevalpack",
+      "category": "variable_and_call_fix",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/hef_py_099.json"
+    },
+    {
+      "task_id": "quix_wrap",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/quix_wrap.json"
+    },
+    {
+      "task_id": "quix_to_base",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/quix_to_base.json"
+    },
+    {
+      "task_id": "quix_is_valid_parenthesization",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/quix_is_valid_parenthesization.json"
+    },
+    {
+      "task_id": "quix_subsequences",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/quix_subsequences.json"
+    },
+    {
+      "task_id": "quix_rpn_eval",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "evolution",
+      "path": "tasks/quix_rpn_eval.json"
+    },
+    {
+      "task_id": "quix_lis",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/quix_lis.json"
+    },
+    {
+      "task_id": "quix_kth",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "evolution",
+      "path": "tasks/quix_kth.json"
+    },
+    {
+      "task_id": "quix_get_factors",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "evolution",
+      "path": "tasks/quix_get_factors.json"
+    },
+    {
+      "task_id": "quix_shunting_yard",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "probe",
+      "path": "tasks/quix_shunting_yard.json"
+    },
+    {
+      "task_id": "quix_possible_change",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "probe",
+      "path": "tasks/quix_possible_change.json"
+    },
+    {
+      "task_id": "quix_find_in_sorted",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "probe",
+      "path": "tasks/quix_find_in_sorted.json"
+    },
+    {
+      "task_id": "quix_sieve",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "regression",
+      "path": "tasks/quix_sieve.json"
+    },
+    {
+      "task_id": "quix_lcs_length",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "regression",
+      "path": "tasks/quix_lcs_length.json"
+    },
+    {
+      "task_id": "quix_bucketsort",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "regression",
+      "path": "tasks/quix_bucketsort.json"
+    },
+    {
+      "task_id": "quix_longest_common_subsequence",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/quix_longest_common_subsequence.json"
+    },
+    {
+      "task_id": "quix_powerset",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/quix_powerset.json"
+    },
+    {
+      "task_id": "quix_max_sublist_sum",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/quix_max_sublist_sum.json"
+    },
+    {
+      "task_id": "quix_quicksort",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "medium",
+      "split": "held_out",
+      "path": "tasks/quix_quicksort.json"
+    },
+    {
+      "task_id": "quix_bitcount",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "easy",
+      "split": "held_out",
+      "path": "tasks/quix_bitcount.json"
+    },
+    {
+      "task_id": "quix_find_first_in_sorted",
+      "source": "jkoppel/QuixBugs",
+      "category": "algorithm_debug",
+      "difficulty": "hard",
+      "split": "held_out",
+      "path": "tasks/quix_find_first_in_sorted.json"
+    }
+  ]
+}

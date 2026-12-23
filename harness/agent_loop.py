@@ -20,7 +20,7 @@ ContextObserver = Callable[[ModelContext, int], None]
 RunFields = dict[str, JSONValue]
 RunObserver = Callable[[str, RunFields], None]
 CheckpointWriter = Callable[[Session], None]
-StopReason = Literal["final_answer", "max_rounds"]
+StopReason = Literal["final_answer", "max_rounds", "loop_stalled"]
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:
@@ -47,6 +47,8 @@ class AgentRunResult:
     model_calls: int
     tool_calls: int
     final_message: AssistantMessage | None
+    repeated_blocks: int = 0
+    tool_errors: int = 0
 
     @property
     def completed(self) -> bool:
@@ -66,10 +68,16 @@ class AgentLoop:
     approve_tool: ApprovalCallback | None = None
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     before_context: Callable[[], None] | None = None
+    max_repeated_calls: int = 0
+    max_consecutive_tool_errors: int = 0
 
     def __post_init__(self) -> None:
         if self.max_rounds < 1:
             raise ValueError("max_rounds 必须是正整数。")
+        if self.max_repeated_calls < 0:
+            raise ValueError("max_repeated_calls 不能为负数。")
+        if self.max_consecutive_tool_errors < 0:
+            raise ValueError("max_consecutive_tool_errors 不能为负数。")
 
     def run(
         self,
@@ -96,7 +104,8 @@ class AgentLoop:
             if on_event is not None:
                 on_event(event, fields)
 
-        model_calls = tool_calls = 0
+        model_calls = tool_calls = repeated_blocks = tool_errors = consecutive_errors = 0
+        call_counts: dict[tuple[str, str], int] = {}
         stop_reason = "error"
         stage = "checkpoint"
         round_number = 0
@@ -138,7 +147,7 @@ class AgentLoop:
 
                 if not reply.tool_calls:
                     stop_reason = "final_answer"
-                    return AgentRunResult("final_answer", model_calls, tool_calls, reply)
+                    return AgentRunResult("final_answer", model_calls, tool_calls, reply, repeated_blocks, tool_errors)
 
                 # Unknown names originate from the model and may contain arbitrary text.
                 registered_names = set(self.tools.names)
@@ -148,6 +157,7 @@ class AgentLoop:
                     tool_calls += 1
                     tool_name = call.name if call.name in registered_names else None
                     hook_name = call.name if call.name in visible_names else None
+                    call_key = _call_key(call)
                     fields: RunFields = {
                         "round": round_number,
                         "index": tool_calls,
@@ -157,11 +167,22 @@ class AgentLoop:
                     with _observe_call(on_event, "tool", fields) as outcome:
                         status = "error"
                         try:
-                            if resume and _call_key(call) in settled:
+                            if resume and call_key in settled:
                                 status = "duplicate_skipped"
                                 outcome["decision_source"] = "checkpoint"
                                 tool_result = ToolResultMessage(
                                     call.id, "恢复时跳过与检查点完全相同的操作，请参考已保存的结果。", True,
+                                    ToolReceipt("runtime", status, "none"),
+                                )
+                            elif self.max_repeated_calls > 0 and call_counts.get(call_key, 0) >= self.max_repeated_calls:
+                                status = "repeated_blocked"
+                                repeated_blocks += 1
+                                outcome["decision_source"] = "loop_guard"
+                                tool_result = ToolResultMessage(
+                                    call.id,
+                                    f"检测到重复工具调用（{call.name} 相同参数已执行 {call_counts[call_key]} 次）。"
+                                    "请根据已有结果调整方案、修改参数或直接给出最终答复。",
+                                    True,
                                     ToolReceipt("runtime", status, "none"),
                                 )
                             elif self.hooks is not None and not self.hooks.before_tool(hook_name):
@@ -214,6 +235,13 @@ class AgentLoop:
                                         raise CheckpointError(
                                             f"工具 {tool_name} 执行报错，副作用可能已发生。请用 --pending-tools 查看并人工核对。"
                                         )
+                            if status != "repeated_blocked":
+                                call_counts[call_key] = call_counts.get(call_key, 0) + 1
+                            if tool_result.is_error:
+                                tool_errors += 1
+                                consecutive_errors += 1
+                            else:
+                                consecutive_errors = 0
                             outcome.update(is_error=tool_result.is_error, status=status,
                                            result_chars=len(tool_result.content))
                             if tool_result.receipt is not None:
@@ -228,8 +256,12 @@ class AgentLoop:
                             if self.hooks is not None:
                                 self.hooks.emit(HookEvent.POST_TOOL, tool=hook_name, status=status)
 
+                if self.max_consecutive_tool_errors > 0 and consecutive_errors >= self.max_consecutive_tool_errors:
+                    stop_reason = "loop_stalled"
+                    return AgentRunResult("loop_stalled", model_calls, tool_calls, None, repeated_blocks, tool_errors)
+
             stop_reason = "max_rounds"
-            return AgentRunResult("max_rounds", model_calls, tool_calls, None)
+            return AgentRunResult("max_rounds", model_calls, tool_calls, None, repeated_blocks, tool_errors)
         except KeyboardInterrupt:
             stop_reason = "cancelled"
             raise
@@ -239,7 +271,8 @@ class AgentLoop:
         finally:
             emit(
                 "run_end", stop_reason=stop_reason, model_calls=model_calls,
-                tool_calls=tool_calls, duration_ms=_elapsed_ms(started),
+                tool_calls=tool_calls, repeated_blocks=repeated_blocks,
+                tool_errors=tool_errors, duration_ms=_elapsed_ms(started),
             )
 
 

@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_128",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `prod_signs`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：You are given an array arr of integers and you need to return sum of magnitudes of integers multiplied by product of all signs",
+  "files": {
+    "solution.py": "def prod_signs(arr):\n    \"\"\"\n    You are given an array arr of integers and you need to return\n    sum of magnitudes of integers multiplied by product of all signs\n    of each number in the array, represented by 1, -1 or 0.\n    Note: return None for empty arr.\n    Example:\n    >>> prod_signs([1, 2, 2, -4]) == -9\n    >>> prod_signs([0, 1]) == 0\n    >>> prod_signs([]) == None\n    \"\"\"\n    if not arr: return None\n    prod = 0 if 0 in arr else (-1) ** 2 * len(list(filter(lambda x: x < 0, arr)))\n    return prod * sum([abs(i) for i in arr])\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import prod_signs\n\ndef check(prod_signs):\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert prod_signs([1, 2, 2, -4]) == -9\n    assert prod_signs([0, 1]) == 0\n    assert prod_signs([]) == None\n\ndef test_prod_signs():\n    check(prod_signs)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import prod_signs\n\ndef check(prod_signs):\n\n    # Check some simple cases\n    assert True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert prod_signs([1, 2, 2, -4]) == -9\n    assert prod_signs([0, 1]) == 0\n    assert prod_signs([1, 1, 1, 2, 3, -1, 1]) == -10\n    assert prod_signs([]) == None\n    assert prod_signs([2, 4,1, 2, -1, -1, 9]) == 20\n    assert prod_signs([-1, 1, -1, 1]) == 4\n    assert prod_signs([-1, 1, 1, 1]) == -4\n    assert prod_signs([-1, 1, 1, 0]) == 0\n\n    # Check some edge cases that are easy to work out by hand.\n    assert True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_prod_signs():\n    check(prod_signs)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/128",
+    "entry_point": "prod_signs",
+    "bug_type": "excess logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

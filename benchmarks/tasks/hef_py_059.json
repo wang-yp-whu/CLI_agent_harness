@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_059",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "medium",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `largest_prime_factor`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Return the largest prime factor of n. Assume n > 1 and is not a prime. 29",
+  "files": {
+    "solution.py": "def largest_prime_factor(n: int):\n    \"\"\"\n    Return the largest prime factor of n. Assume n > 1 and is not a prime.\n    >>> largest_prime_factor(13195)\n    29\n    >>> largest_prime_factor(2048)\n    2\n    \"\"\"\n    def is_prime(k):\n        if k < 2:\n            return False\n        for i in range(2, k - 1):\n            if k % i == 0:\n                return False\n        return True\n    largest = 1\n    for j in range(2, n + 1):\n        if n % j == 0 and is_prime(n):\n            largest = max(largest, j)\n    return largest\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import largest_prime_factor\n\ndef check(largest_prime_factor):\n    assert largest_prime_factor(2048) == 2\n    assert largest_prime_factor(13195) == 29\n\ndef test_largest_prime_factor():\n    check(largest_prime_factor)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import largest_prime_factor\n\ndef check(largest_prime_factor):\n    assert largest_prime_factor(15) == 5\n    assert largest_prime_factor(27) == 3\n    assert largest_prime_factor(63) == 7\n    assert largest_prime_factor(330) == 11\n    assert largest_prime_factor(13195) == 29\n\ndef test_largest_prime_factor():\n    check(largest_prime_factor)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/59",
+    "entry_point": "largest_prime_factor",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

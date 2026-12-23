@@ -1,0 +1,24 @@
+{
+  "task_id": "quix_kth",
+  "source": "jkoppel/QuixBugs",
+  "category": "algorithm_debug",
+  "difficulty": "easy",
+  "split": "evolution",
+  "prompt": "工作区中的 `kth.py` 实现了经典算法 `kth`，但存在隐藏的代码缺陷。\n请阅读 `kth.py` 和公开测试 `test_public.py`，定位并修复 `kth.py` 中的缺陷（注意边界条件与终止条件，不要修改测试文件），然后调用 `run_tests` 验证通过。",
+  "files": {
+    "kth.py": "def kth(arr, k):\n    pivot = arr[0]\n    below = [x for x in arr if x < pivot]\n    above = [x for x in arr if x > pivot]\n\n    num_less = len(below)\n    num_lessoreq = len(arr) - len(above)\n\n    if k < num_less:\n        return kth(below, k)\n    elif k >= num_lessoreq:\n        return kth(above, k)\n    else:\n        return pivot\n\n\n\n\"\"\"\nQuickSelect\n\nThis is an efficient equivalent to sorted(arr)[k].\n\nInput:\n    arr: A list of ints\n    k: An int\n\nPrecondition:\n    0 <= k < len(arr)\n\nOutput:\n    The kth-lowest element of arr (0-based)\n\"\"\"\n"
+  },
+  "public_tests": {
+    "test_public.py": "import json\nimport pytest\nfrom kth import kth\n\nCASES = json.loads('[[[[1, 2, 3, 4, 5, 6, 7], 4], 5], [[[3, 6, 7, 1, 6, 3, 8, 9], 5], 7]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_kth(args, expected):\n    assert kth(*args) == expected\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "import json\nimport pytest\nfrom kth import kth\n\nCASES = json.loads('[[[[1, 2, 3, 4, 5, 6, 7], 4], 5], [[[3, 6, 7, 1, 6, 3, 8, 9], 5], 7], [[[3, 6, 7, 1, 6, 3, 8, 9], 2], 3], [[[2, 6, 8, 3, 5, 7], 0], 2], [[[34, 25, 7, 1, 9], 4], 34], [[[45, 2, 6, 8, 42, 90, 322], 1], 6], [[[45, 2, 6, 8, 42, 90, 322], 6], 322]]')\n\n@pytest.mark.parametrize('args,expected', CASES)\ndef test_kth(args, expected):\n    assert kth(*args) == expected\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 8,
+  "metadata": {
+    "original_task_id": "kth",
+    "total_testcases": 7,
+    "public_testcases": 2
+  }
+}

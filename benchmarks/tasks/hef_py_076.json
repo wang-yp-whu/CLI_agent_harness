@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_076",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "hard",
+  "split": "regression",
+  "prompt": "工作区中的 `solution.py` 包含函数 `is_simple_power`，但当前实现存在缺陷（失败表现：infinite loop）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Your task is to write a function that returns true if a number x is a simple power of n and false in other cases.",
+  "files": {
+    "solution.py": "def is_simple_power(x, n):\n    \"\"\"\n    Your task is to write a function that returns true if a number x is a simple\n    power of n and false in other cases.\n    x is a simple power of n if n**int=x\n    For example:\n    is_simple_power(1, 4) => true\n    is_simple_power(2, 2) => true\n    is_simple_power(8, 2) => true\n    is_simple_power(3, 2) => false\n    is_simple_power(3, 1) => false\n    is_simple_power(5, 3) => false\n    \"\"\"\n    if (n == 1): \n        return (x == 1) \n    power = 1\n    while (n < x): \n        power = power * n \n    return (power == x) \n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import is_simple_power\n\ndef check(is_simple_power):\n    # Check some simple cases\n    assert is_simple_power(1, 4)== True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(2, 2)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(8, 2)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(3, 2)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(3, 1)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(5, 3)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    # Check some edge cases that are easy to work out by hand.\n\ndef test_is_simple_power():\n    check(is_simple_power)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import is_simple_power\n\ndef check(is_simple_power):\n\n    # Check some simple cases\n    assert is_simple_power(1, 4)== True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(2, 2)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(8, 2)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(3, 2)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(3, 1)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(5, 3)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    # Check some simple cases\n    assert is_simple_power(16, 2)== True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(143214, 16)== False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(4, 2)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(9, 3)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(16, 4)==True, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(24, 2)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(128, 4)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n    assert is_simple_power(12, 6)==False, \"This prints if this assert fails 1 (good for debugging!)\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert is_simple_power(1, 1)==True, \"This prints if this assert fails 2 (also good for debugging!)\"\n    assert is_simple_power(1, 12)==True, \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_is_simple_power():\n    check(is_simple_power)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/76",
+    "entry_point": "is_simple_power",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "infinite loop"
+  }
+}

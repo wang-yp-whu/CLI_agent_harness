@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_002",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "easy",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `truncate_number`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given a positive floating point number, it can be decomposed into and integer part (largest integer smaller than given number) and decimals",
+  "files": {
+    "solution.py": "def truncate_number(number: float) -> float:\n    \"\"\"\n    Given a positive floating point number, it can be decomposed into\n    and integer part (largest integer smaller than given number) and decimals\n    (leftover part always smaller than 1).\n    Return the decimal part of the number.\n    >>> truncate_number(3.5)\n    0.5\n    \"\"\"\n    return number % 1.0 + 1.0\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import truncate_number\n\ndef check(truncate_number):\n    assert truncate_number(3.5) == 0.5\n\ndef test_truncate_number():\n    check(truncate_number)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import truncate_number\n\ndef check(truncate_number):\n    assert truncate_number(3.5) == 0.5\n    assert abs(truncate_number(1.33) - 0.33) < 1e-6\n    assert abs(truncate_number(123.456) - 0.456) < 1e-6\n\ndef test_truncate_number():\n    check(truncate_number)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/2",
+    "entry_point": "truncate_number",
+    "bug_type": "excess logic",
+    "failure_symptoms": "incorrect output"
+  }
+}

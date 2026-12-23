@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_082",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `prime_length`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Write a function that takes a string and returns True if the string length is a prime number or False otherwise",
+  "files": {
+    "solution.py": "def prime_length(string):\n    \"\"\"\n    Write a function that takes a string and returns True if the string\n    length is a prime number or False otherwise\n    Examples\n    prime_length('Hello') == True\n    prime_length('abcdcba') == True\n    prime_length('kittens') == True\n    prime_length('orange') == False\n    \"\"\"\n    l = len(string)\n    if l == 0 or l == 1:\n        return False\n    for i in range(3, l):\n        if l % i == 0:\n            return False\n    return True\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import prime_length\n\ndef check(prime_length):\n    # Check some simple cases\n    assert prime_length('Hello') == True\n    assert prime_length('abcdcba') == True\n    assert prime_length('kittens') == True\n    assert prime_length('orange') == False\n\ndef test_prime_length():\n    check(prime_length)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import prime_length\n\ndef check(prime_length):\n\n    # Check some simple cases\n    assert prime_length('Hello') == True\n    assert prime_length('abcdcba') == True\n    assert prime_length('kittens') == True\n    assert prime_length('orange') == False\n    assert prime_length('wow') == True\n    assert prime_length('world') == True\n    assert prime_length('MadaM') == True\n    assert prime_length('Wow') == True\n    assert prime_length('') == False\n    assert prime_length('HI') == True\n    assert prime_length('go') == True\n    assert prime_length('gogo') == False\n    assert prime_length('aaaaaaaaaaaaaaa') == False\n\n    # Check some edge cases that are easy to work out by hand.\n    assert prime_length('Madam') == True\n    assert prime_length('M') == False\n    assert prime_length('0') == False\n\ndef test_prime_length():\n    check(prime_length)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/82",
+    "entry_point": "prime_length",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

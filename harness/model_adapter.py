@@ -40,6 +40,7 @@ class OpenAICompatibleModel:
     def __init__(
         self, *, model: str, base_url: str, timeout: int = DEFAULT_REQUEST_TIMEOUT,
         on_usage: UsageObserver | None = None, max_output_tokens: int | None = None,
+        temperature: float | None = None, reasoning_effort: str | None = None,
     ) -> None:
         if not model.strip():
             raise ValueError("模型名称不能为空。")
@@ -51,6 +52,8 @@ class OpenAICompatibleModel:
         self.timeout = timeout
         self.on_usage = on_usage
         self.max_output_tokens = max_output_tokens
+        self.temperature = temperature
+        self.reasoning_effort = reasoning_effort
         self.last_usage: tuple[int | None, int | None] = (None, None)
         self.last_response_bytes = 0
         self.last_attempts = 0
@@ -130,6 +133,10 @@ class OpenAICompatibleModel:
         payload["stream"] = stream
         if self.max_output_tokens is not None:
             payload["max_tokens"] = self.max_output_tokens
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
         if stream and include_usage:
             payload["stream_options"] = {"include_usage": True}
         return Request(
@@ -208,6 +215,14 @@ class OpenAICompatibleModel:
             summary = _summary_text(context.history_summary)
             if summary:
                 messages.append({"role": "user", "content": summary})
+
+        dynamic_messages: list[dict[str, Any]] = []
+        if context.turn_skills:
+            skills_text = (
+                "本轮自动启用的技能指令（请在不违反系统指令和项目规则的前提下遵循）：\n\n"
+                + "\n\n".join(context.turn_skills)
+            )
+            dynamic_messages.append({"role": "user", "content": skills_text})
         if context.retrieved_references:
             references = json.dumps(
                 context.retrieved_references, ensure_ascii=False, default=context_json_fields,
@@ -217,12 +232,25 @@ class OpenAICompatibleModel:
                 label = "恢复状态与参考资料"
             else:
                 label = "记忆与跨会话参考资料" if "memory" in kinds else "跨会话检索参考资料"
-            messages.append({"role": "user", "content": f"{label}（JSON）：\n{references}"})
-        for turn in (*context.recent_turns, context.current_turn):
-            messages.extend(cls._message_to_api(message) for message in turn)
+            dynamic_messages.append({"role": "user", "content": f"{label}（JSON）：\n{references}"})
+
+        if context.dynamic_layers_placement == "before_current_turn":
+            for turn in context.recent_turns:
+                messages.extend(cls._message_to_api(message) for message in turn)
+            messages.extend(dynamic_messages)
+            messages.extend(cls._message_to_api(message) for message in context.current_turn)
+        else:
+            messages.extend(dynamic_messages)
+            for turn in (*context.recent_turns, context.current_turn):
+                messages.extend(cls._message_to_api(message) for message in turn)
 
         payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
         if context.tools:
+            ordered_tools = (
+                tuple(sorted(context.tools, key=lambda tool: tool.name))
+                if context.stable_tool_order
+                else context.tools
+            )
             payload["tools"] = [
                 {
                     "type": "function",
@@ -232,7 +260,7 @@ class OpenAICompatibleModel:
                         "parameters": tool.parameters,
                     },
                 }
-                for tool in context.tools
+                for tool in ordered_tools
             ]
         return payload
 
@@ -373,10 +401,14 @@ class DeepSeekModel(OpenAICompatibleModel):
     """Use authenticated, non-thinking Chat Completions at DeepSeek's official endpoint."""
 
     def __init__(
-        self, *, model: str, api_key: str, on_usage: UsageObserver | None = None,
-        max_output_tokens: int | None = None,
+        self, *, model: str, api_key: str, timeout: int = DEFAULT_REQUEST_TIMEOUT,
+        on_usage: UsageObserver | None = None, max_output_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> None:
-        super().__init__(model=model, base_url=DEEPSEEK_BASE_URL, on_usage=on_usage, max_output_tokens=max_output_tokens)
+        super().__init__(
+            model=model, base_url=DEEPSEEK_BASE_URL, timeout=timeout,
+            on_usage=on_usage, max_output_tokens=max_output_tokens, temperature=temperature,
+        )
         validate_deepseek_api_key(api_key)
         self._api_key = api_key
 

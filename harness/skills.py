@@ -34,12 +34,19 @@ def _description_terms(text: str) -> set[str]:
     return terms - _LOW_SIGNAL_TERMS
 
 
+_VALID_STATUSES = frozenset({"draft", "candidate", "active", "archived"})
+
+
 @dataclass(frozen=True, slots=True)
 class Skill:
     name: str
     description: str
     instructions: str
     path: Path
+    version: str = "1.0.0"
+    task_types: tuple[str, ...] = ()
+    status: str = "active"
+    parent_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +62,12 @@ class SkillCatalog:
     skills: tuple[Skill, ...]
 
     @classmethod
-    def discover(cls, directories: tuple[str, ...]) -> "SkillCatalog":
+    def discover(
+        cls,
+        directories: tuple[str, ...],
+        *,
+        include_statuses: frozenset[str] | None = frozenset({"active"}),
+    ) -> "SkillCatalog":
         found: list[Skill] = []
         seen: set[str] = set()
         for raw_directory in directories:
@@ -71,6 +83,8 @@ class SkillCatalog:
                 if not entry.is_dir() or not skill_file.is_file():
                     continue
                 skill = _parse_skill(skill_file, fallback_name=entry.name)
+                if include_statuses is not None and skill.status not in include_statuses:
+                    continue
                 if skill.name in seen:
                     raise SkillError(f"发现重复技能名称：{skill.name!r}。")
                 seen.add(skill.name)
@@ -144,6 +158,10 @@ def _parse_skill(path: Path, *, fallback_name: str) -> Skill:
 
     name = fallback_name
     description = ""
+    version = "1.0.0"
+    task_types: tuple[str, ...] = ()
+    status = "active"
+    parent_version: str | None = None
     instructions = content
     if content.startswith("---\n"):
         end = content.find("\n---\n", 4)
@@ -151,6 +169,8 @@ def _parse_skill(path: Path, *, fallback_name: str) -> Skill:
             raise SkillError(f"技能文件的 front matter 未闭合：{path}。")
         metadata = content[4:end].splitlines()
         for line in metadata:
+            if not line.strip():
+                continue
             if ":" not in line:
                 raise SkillError(f"技能文件元数据格式错误：{path}。")
             key, value = line.split(":", 1)
@@ -159,6 +179,19 @@ def _parse_skill(path: Path, *, fallback_name: str) -> Skill:
                 name = value
             elif key == "description":
                 description = value
+            elif key == "version":
+                if not value:
+                    raise SkillError(f"技能版本号不能为空：{path}。")
+                version = value
+            elif key == "task_types":
+                cleaned = value.strip("[]")
+                task_types = tuple(part.strip().strip("'\"") for part in cleaned.split(",") if part.strip())
+            elif key == "status":
+                if value not in _VALID_STATUSES:
+                    raise SkillError(f"技能状态无效 {value!r}，支持 {sorted(_VALID_STATUSES)!r}：{path}。")
+                status = value
+            elif key == "parent_version":
+                parent_version = value or None
             else:
                 raise SkillError(f"技能文件包含未知元数据字段 {key!r}：{path}。")
         instructions = content[end + len("\n---\n"):]
@@ -173,4 +206,7 @@ def _parse_skill(path: Path, *, fallback_name: str) -> Skill:
             "",
         )
         description = first_heading or "无描述"
-    return Skill(name, description, instructions.strip(), path)
+    return Skill(
+        name, description, instructions.strip(), path,
+        version=version, task_types=task_types, status=status, parent_version=parent_version,
+    )

@@ -1,0 +1,21 @@
+{
+  "servers": [
+    {
+      "name": "github",
+      "transport": "http",
+      "url": "https://api.githubcopilot.com/mcp/readonly",
+      "prefix": "gh_",
+      "auth_env": "GITHUB_MCP_PAT",
+      "headers": {
+        "X-MCP-Toolsets": "repos,issues,pull_requests",
+        "X-MCP-Readonly": "true"
+      },
+      "default_tool_effect": "read_only",
+      "timeouts": {
+        "initialize": 15,
+        "discovery": 15,
+        "call": 30
+      }
+    }
+  ]
+}

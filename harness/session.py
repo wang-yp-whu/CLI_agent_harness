@@ -62,6 +62,7 @@ class Session:
         self._messages: list[Message] = []
         self.id = uuid4().hex
         self.last_checkpoint: str | None = None
+        self.created_at: str | None = None
         self.local_only = False
 
     @property

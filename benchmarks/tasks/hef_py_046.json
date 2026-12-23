@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_046",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "medium",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `fib4`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：The Fib4 number sequence is a sequence similar to the Fibbonacci sequnece that's defined as follows: fib4(0) -> 0",
+  "files": {
+    "solution.py": "def fib4(n: int):\n    \"\"\"\n    The Fib4 number sequence is a sequence similar to the Fibbonacci sequnece that's defined as follows:\n    fib4(0) -> 0\n    fib4(1) -> 0\n    fib4(2) -> 2\n    fib4(3) -> 0\n    fib4(n) -> fib4(n-1) + fib4(n-2) + fib4(n-3) + fib4(n-4).\n    Please write a function to efficiently compute the n-th element of the fib4 number sequence.  Do not use recursion.\n    >>> fib4(5)\n    4\n    >>> fib4(6)\n    8\n    >>> fib4(7)\n    14\n    \"\"\"\n    results = [0, 0, 2, 0]\n    if n < 4:\n        return results[n]\n\n    for _ in range(4, n + 1):\n        results.append(results[-1] + results[-2] + results[-3] + results[-4])\n        results.pop(0)\n\n    return results[-2]\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import fib4\n\ndef check(fib4):\n    assert fib4(5) == 4\n    assert fib4(6) == 8\n    assert fib4(7) == 14\n\ndef test_fib4():\n    check(fib4)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import fib4\n\ndef check(fib4):\n    assert fib4(5) == 4\n    assert fib4(8) == 28\n    assert fib4(10) == 104\n    assert fib4(12) == 386\n\ndef test_fib4():\n    check(fib4)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/46",
+    "entry_point": "fib4",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_073",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "medium",
+  "split": "held_out",
+  "prompt": "工作区中的 `solution.py` 包含函数 `smallest_change`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given an array arr of integers, find the minimum number of elements that need to be changed to make the array palindromic. A palindromic array is an array that",
+  "files": {
+    "solution.py": "def smallest_change(arr):\n    \"\"\"\n    Given an array arr of integers, find the minimum number of elements that\n    need to be changed to make the array palindromic. A palindromic array is an array that\n    is read the same backwards and forwards. In one change, you can change one element to any other element.\n    For example:\n    smallest_change([1,2,3,5,4,7,9,6]) == 4\n    smallest_change([1, 2, 3, 4, 3, 2, 2]) == 1\n    smallest_change([1, 2, 3, 2, 1]) == 0\n    \"\"\"\n    ans = 0\n    for i in range(len(arr) // 2):\n        if ans != arr[len(arr) - i - 1]:\n            ans += 1\n    return ans\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import smallest_change\n\ndef check(smallest_change):\n    # Check some simple cases\n    assert smallest_change([1,2,3,5,4,7,9,6]) == 4\n    assert smallest_change([1, 2, 3, 4, 3, 2, 2]) == 1\n    # Check some edge cases that are easy to work out by hand.\n    assert smallest_change([1, 2, 3, 2, 1]) == 0\n    assert smallest_change([3, 1, 1, 3]) == 0\n\ndef test_smallest_change():\n    check(smallest_change)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import smallest_change\n\ndef check(smallest_change):\n\n    # Check some simple cases\n    assert smallest_change([1,2,3,5,4,7,9,6]) == 4\n    assert smallest_change([1, 2, 3, 4, 3, 2, 2]) == 1\n    assert smallest_change([1, 4, 2]) == 1\n    assert smallest_change([1, 4, 4, 2]) == 1\n\n    # Check some edge cases that are easy to work out by hand.\n    assert smallest_change([1, 2, 3, 2, 1]) == 0\n    assert smallest_change([3, 1, 1, 3]) == 0\n    assert smallest_change([1]) == 0\n    assert smallest_change([0, 1]) == 1\n\ndef test_smallest_change():\n    check(smallest_change)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/73",
+    "entry_point": "smallest_change",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

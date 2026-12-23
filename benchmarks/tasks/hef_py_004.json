@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_004",
+  "source": "bigcode/humanevalpack",
+  "category": "variable_and_call_fix",
+  "difficulty": "easy",
+  "split": "probe",
+  "prompt": "工作区中的 `solution.py` 包含函数 `mean_absolute_deviation`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：For a given list of input numbers, calculate Mean Absolute Deviation around the mean of this dataset.",
+  "files": {
+    "solution.py": "from typing import List\n\n\ndef mean_absolute_deviation(numbers: List[float]) -> float:\n    \"\"\"\n    For a given list of input numbers, calculate Mean Absolute Deviation\n    around the mean of this dataset.\n    Mean Absolute Deviation is the average absolute difference between each\n    element and a centerpoint (mean in this case):\n    MAD = average | x - x_mean |\n    >>> mean_absolute_deviation([1.0, 2.0, 3.0, 4.0])\n    1.0\n    \"\"\"\n    mean = sum(numbers) / len(numbers)\n    return sum(abs(x - mean) for x in numbers) / mean\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import mean_absolute_deviation\n\ndef check(mean_absolute_deviation):\n    assert abs(mean_absolute_deviation([1.0, 2.0, 3.0, 4.0]) - 1.0) < 1e-6\n\ndef test_mean_absolute_deviation():\n    check(mean_absolute_deviation)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import mean_absolute_deviation\n\ndef check(mean_absolute_deviation):\n    assert abs(mean_absolute_deviation([1.0, 2.0, 3.0]) - 2.0/3.0) < 1e-6\n    assert abs(mean_absolute_deviation([1.0, 2.0, 3.0, 4.0]) - 1.0) < 1e-6\n    assert abs(mean_absolute_deviation([1.0, 2.0, 3.0, 4.0, 5.0]) - 6.0/5.0) < 1e-6\n\ndef test_mean_absolute_deviation():\n    check(mean_absolute_deviation)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/4",
+    "entry_point": "mean_absolute_deviation",
+    "bug_type": "variable misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

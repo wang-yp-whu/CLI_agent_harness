@@ -83,6 +83,10 @@ class SemanticSkillSelector:
         if self.max_skills < 1:
             raise ValueError("自动选择的技能数量上限必须为正整数。")
 
+    def clear_cache(self) -> None:
+        """Invalidate cached description embeddings after skill updates."""
+        self._description_vectors.clear()
+
     def rank(self, catalog: SkillCatalog, prompt: str) -> tuple[SkillMatch, ...]:
         """Return all description matches from highest to lowest cosine similarity."""
         if not prompt.strip() or not catalog.skills:

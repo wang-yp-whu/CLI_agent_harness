@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_089",
+  "source": "bigcode/humanevalpack",
+  "category": "operator_and_boundary",
+  "difficulty": "hard",
+  "split": "evolution",
+  "prompt": "工作区中的 `solution.py` 包含函数 `encrypt`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Create a function encrypt that takes a string as an argument and returns a string encrypted with the alphabet being rotated.",
+  "files": {
+    "solution.py": "def encrypt(s):\n    \"\"\"\n    Create a function encrypt that takes a string as an argument and\n    returns a string encrypted with the alphabet being rotated.\n    The alphabet should be rotated in a manner such that the letters\n    shift down by two multiplied to two places.\n    For example:\n    encrypt('hi') returns 'lm'\n    encrypt('asdfghjkl') returns 'ewhjklnop'\n    encrypt('gf') returns 'kj'\n    encrypt('et') returns 'ix'\n    \"\"\"\n    d = 'abcdefghijklmnopqrstuvwxyz'\n    out = ''\n    for c in s:\n        if c in d:\n            out += d[(d.index(c)+2*2) % 24]\n        else:\n            out += c\n    return out\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import encrypt\n\ndef check(encrypt):\n    # Check some simple cases\n    assert encrypt('hi') == 'lm', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('asdfghjkl') == 'ewhjklnop', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('gf') == 'kj', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('et') == 'ix'\n\ndef test_encrypt():\n    check(encrypt)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import encrypt\n\ndef check(encrypt):\n\n    # Check some simple cases\n    assert encrypt('hi') == 'lm', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('asdfghjkl') == 'ewhjklnop', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('gf') == 'kj', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('et') == 'ix', \"This prints if this assert fails 1 (good for debugging!)\"\n\n    assert encrypt('faewfawefaewg')=='jeiajeaijeiak', \"This prints if this assert fails 1 (good for debugging!)\"\n    assert encrypt('hellomyfriend')=='lippsqcjvmirh', \"This prints if this assert fails 2 (good for debugging!)\"\n    assert encrypt('dxzdlmnilfuhmilufhlihufnmlimnufhlimnufhfucufh')=='hbdhpqrmpjylqmpyjlpmlyjrqpmqryjlpmqryjljygyjl', \"This prints if this assert fails 3 (good for debugging!)\"\n\n    # Check some edge cases that are easy to work out by hand.\n    assert encrypt('a')=='e', \"This prints if this assert fails 2 (also good for debugging!)\"\n\ndef test_encrypt():\n    check(encrypt)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/89",
+    "entry_point": "encrypt",
+    "bug_type": "value misuse",
+    "failure_symptoms": "incorrect output"
+  }
+}

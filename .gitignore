@@ -1,20 +1,69 @@
+# Python & test caches
 __pycache__/
 *.py[cod]
-.DS_Store
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
 
-# Local credential files are never loaded by the harness.
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Local credentials & keys (never commit secrets)
 .env
 .env.*
 !.env.example
+.deepseek_key
+*.pem
+*.key
 
-# Default workspace runtime data (custom output locations are not covered).
+# Default workspace runtime data, local Ollama models (~5.5 GB), and locks
 /.harness/ollama/
 /.harness/sessions/
 /.harness/logs/
+# Local runtime memory (Markdown-First truth lives under /.harness/memory/;
+# ignore by default for personal runs — remove the next line if sharing project memory in Git,
+# while always keeping SQLite vector caches, locks, and archives ignored)
+/.harness/memory/
 /.harness/memory.json
+/.harness/memory_archive.jsonl
+/.harness/memory_index.sqlite*
+/.harness/session_index.sqlite*
 /.harness/.memory.json.harness.lock
 /.harness/.memory.json.*.tmp
+*.harness.lock
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.tmp
 
-# Local development documents.
+# Raw cloned open-source benchmark sources (reproducible via benchmarks/build_benchmark.py)
+/benchmarks/raw/
+
+# Experiment runtime artifacts & large logs (final summary tables live in EXPERIMENTS.md)
+/experiments/
+
+# Local private development notes & design/experiment docs
 /AGENTS.md
 /模块清单.md
+/EXPERIMENTS.md
+/context_update.md
+/long_memory_update.md
+/实验方案.md

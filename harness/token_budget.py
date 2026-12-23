@@ -11,6 +11,7 @@ from .context import (
     ModelContext,
     clip_text,
 )
+from .context_pipeline import FOLDED_TOOL_PREFIX, fold_oldest_unfolded_tool, strip_turn_tools
 from .model_adapter import OpenAICompatibleModel
 from .session import Message, ToolResultMessage, UserMessage
 from .tools import ToolDefinition
@@ -30,14 +31,26 @@ class TokenBudgetError(ValueError):
 class TokenBudget:
     window: int
     output: int
+    bytes_per_token: float = 1.0
 
     def __post_init__(self) -> None:
         if not 0 < self.output < self.window:
             raise TokenBudgetError("需要 0 < --reserve-output-tokens < --context-window。")
+        if self.bytes_per_token <= 0:
+            raise TokenBudgetError("bytes_per_token 必须为正数。")
 
     @property
     def input_limit(self) -> int:
         return self.window - self.output
+
+    def estimate_parts(self, context: ModelContext) -> dict[str, int]:
+        raw = self.breakdown(context)
+        if self.bytes_per_token == 1.0:
+            return raw
+        return {
+            group: (int((value + self.bytes_per_token - 1e-9) // self.bytes_per_token) if value > 0 else 0)
+            for group, value in raw.items()
+        }
 
     @staticmethod
     def estimate(context: ModelContext) -> int:
@@ -51,16 +64,24 @@ class TokenBudget:
         groups = ["system"]
         if context.history_summary is not None:
             groups.append("summary")
+        dynamic_groups: list[str] = []
+        if context.turn_skills:
+            dynamic_groups.append("turn_skills")
         if context.retrieved_references:
-            groups.append("references")
-        groups.extend("history" for turn in context.recent_turns for _ in turn)
+            dynamic_groups.append("references")
+        if context.dynamic_layers_placement == "before_current_turn":
+            groups.extend("history" for turn in context.recent_turns for _ in turn)
+            groups.extend(dynamic_groups)
+        else:
+            groups.extend(dynamic_groups)
+            groups.extend("history" for turn in context.recent_turns for _ in turn)
         groups.extend(
             "current_input" if isinstance(message, UserMessage) else
             "current_tool_results" if isinstance(message, ToolResultMessage) else "current_assistant"
             for message in context.current_turn
         )
-        parts = dict.fromkeys(("system", "project_rules", "tools", "current_input", "current_assistant",
-                               "current_tool_results", "summary", "history", "references"), 0)
+        parts = dict.fromkeys(("system", "project_rules", "tools", "turn_skills", "current_input",
+                               "current_assistant", "current_tool_results", "summary", "history", "references"), 0)
         for group, message in zip(groups, messages, strict=True):
             parts[group] += _json_size(message) + 8
         if context.project_rules is not None:
@@ -72,9 +93,10 @@ class TokenBudget:
         return parts
 
     def fit(self, context: ModelContext) -> tuple[ModelContext, BudgetReport]:
-        parts = self.breakdown(context)
+        parts = self.estimate_parts(context)
         initial = sum(parts.values())
         original = context
+        folded_by_budget = 0
 
         def over_budget() -> bool:
             return sum(parts.values()) > self.input_limit
@@ -82,7 +104,7 @@ class TokenBudget:
         def apply(candidate: ModelContext) -> None:
             nonlocal context, parts
             context = candidate
-            parts = self.breakdown(context)
+            parts = self.estimate_parts(context)
 
         while context.retrieved_references and over_budget():
             drop_index = _reference_to_drop(context)
@@ -95,24 +117,51 @@ class TokenBudget:
                     if index != drop_index
                 ),
             ))
+
+        # Before dropping entire recent turns, strip tool traces from older history turns first.
+        if context.recent_turns and over_budget():
+            turns_list = list(context.recent_turns)
+            for idx, turn in enumerate(turns_list):
+                if not over_budget():
+                    break
+                stripped = strip_turn_tools(turn)
+                if stripped != turn:
+                    turns_list[idx] = stripped
+                    apply(replace(context, recent_turns=tuple(turns_list)))
+
         while context.recent_turns and over_budget():
             apply(replace(context, recent_turns=context.recent_turns[1:]))
+
+        # Fold older current-turn tool results first to protect the most recent tool output.
+        while parts["current_tool_results"] and over_budget():
+            next_turn = fold_oldest_unfolded_tool(context.current_turn, original.current_turn)
+            if next_turn is None:
+                break
+            folded_by_budget += 1
+            apply(replace(context, current_turn=next_turn))
+
         for limit in (1000, 500, 200, 80, 24) if parts["current_tool_results"] else ():
             if not over_budget():
                 break
             apply(replace(context, current_turn=tuple(
-                replace(message, content=clip_text(message.content, limit))
-                if isinstance(message, ToolResultMessage) else message
-                for message in original.current_turn
+                replace(message, content=clip_text(orig.content, limit))
+                if (
+                    isinstance(message, ToolResultMessage)
+                    and isinstance(orig, ToolResultMessage)
+                    and not message.content.startswith(FOLDED_TOOL_PREFIX)
+                )
+                else message
+                for message, orig in zip(context.current_turn, original.current_turn, strict=True)
             )))
         if context.history_summary is not None and over_budget():
-            fitted_summary = _fit_summary_in_context(context, self.input_limit)
+            fitted_summary = _fit_summary_in_context(context, self.input_limit, bytes_per_token=self.bytes_per_token)
             if fitted_summary is not None:
                 apply(fitted_summary)
         final = sum(parts.values())
         summary_preserved = original.history_summary is None or context.history_summary is not None
         report: BudgetReport = {
-            "estimator": ESTIMATOR, "status": "rejected" if over_budget() else "fit",
+            "estimator": ESTIMATOR if self.bytes_per_token == 1.0 else f"calibrated_utf8_bytes_div_{self.bytes_per_token}",
+            "status": "rejected" if over_budget() else "fit",
             "estimated_before": initial, "estimated_input": final, "input_limit": self.input_limit,
             "context_window": self.window, "reserved_output": self.output,
             "dropped_turns": len(original.recent_turns) - len(context.recent_turns),
@@ -126,6 +175,7 @@ class TokenBudget:
             if context.history_summary is not None else 0,
             "dropped_references": len(original.retrieved_references) - len(context.retrieved_references),
             "clipped_results": sum(a != b for a, b in zip(original.current_turn, context.current_turn)),
+            "folded_results": folded_by_budget,
             **{f"estimate_{group}": value for group, value in parts.items()},
         }
         if over_budget():
@@ -149,7 +199,9 @@ def _reference_to_drop(context: ModelContext) -> int | None:
     return None
 
 
-def _fit_summary_in_context(context: ModelContext, limit: int) -> ModelContext | None:
+def _fit_summary_in_context(
+    context: ModelContext, limit: int, *, bytes_per_token: float = 1.0,
+) -> ModelContext | None:
     """Compress a summary to the available request space without removing it."""
     summary = context.history_summary
     if summary is None:
@@ -171,11 +223,12 @@ def _fit_summary_in_context(context: ModelContext, limit: int) -> ModelContext |
 
     low, high = 1, len(source)
     best: ModelContext | None = None
+    probe = TokenBudget(window=max(limit + 1, 2), output=1, bytes_per_token=bytes_per_token)
     while low <= high:
         middle = (low + high) // 2
         clipped = clip_text(source, middle)
         trial = candidate(clipped)
-        if sum(TokenBudget.breakdown(trial).values()) <= limit:
+        if sum(probe.estimate_parts(trial).values()) <= limit:
             best = trial
             low = middle + 1
         else:

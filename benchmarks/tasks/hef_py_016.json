@@ -1,0 +1,25 @@
+{
+  "task_id": "hef_py_016",
+  "source": "bigcode/humanevalpack",
+  "category": "missing_or_excess_logic",
+  "difficulty": "easy",
+  "split": "held_out",
+  "prompt": "工作区中的 `solution.py` 包含函数 `count_distinct_characters`，但当前实现存在缺陷（失败表现：incorrect output）。\n请阅读 `solution.py` 中的函数签名与文档说明，以及 `test_public.py` 中的公开示例测试，定位并修复 `solution.py` 中的所有 bug（不要修改测试文件），然后运行 `run_tests` 验证。\n功能说明：Given a string, find out how many distinct characters (regardless of case) does it consist of 3",
+  "files": {
+    "solution.py": "def count_distinct_characters(string: str) -> int:\n    \"\"\"\n    Given a string, find out how many distinct characters (regardless of case) does it consist of\n    >>> count_distinct_characters('xyzXYZ')\n    3\n    >>> count_distinct_characters('Jerry')\n    4\n    \"\"\"\n    return len(set(string))\n"
+  },
+  "public_tests": {
+    "test_public.py": "from solution import count_distinct_characters\n\ndef check(count_distinct_characters):\n    assert count_distinct_characters('xyzXYZ') == 3\n    assert count_distinct_characters('Jerry') == 4\n\ndef test_count_distinct_characters():\n    check(count_distinct_characters)\n"
+  },
+  "hidden_tests": {
+    "test_hidden.py": "from solution import count_distinct_characters\n\ndef check(count_distinct_characters):\n    assert count_distinct_characters('') == 0\n    assert count_distinct_characters('abcde') == 5\n    assert count_distinct_characters('abcde' + 'cade' + 'CADE') == 5\n    assert count_distinct_characters('aaaaAAAAaaaa') == 1\n    assert count_distinct_characters('Jerry jERRY JeRRRY') == 5\n\ndef test_count_distinct_characters():\n    check(count_distinct_characters)\n"
+  },
+  "max_rounds": 8,
+  "timeout_seconds": 10,
+  "metadata": {
+    "original_task_id": "Python/16",
+    "entry_point": "count_distinct_characters",
+    "bug_type": "missing logic",
+    "failure_symptoms": "incorrect output"
+  }
+}
