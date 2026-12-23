@@ -101,3 +101,35 @@ export GITHUB_MCP_PAT
 ```
 
 进入聊天后可用 `/mcp` 查看服务状态与已加载工具数、`/mcp check github` 探测延迟、`/mcp restart github` 在断连后手动重连。如需开启写入类 GitHub 工具，可将配置中的 `url` 改为 `https://api.githubcopilot.com/mcp/` 并移除 `X-MCP-Readonly` 与 `default_tool_effect`（未声明为 `read_only` 的工具默认需要人工审批）。用完后可运行 `unset GITHUB_MCP_PAT` 清除环境变量。
+
+## 切换上下文组装策略
+
+默认策略为 `default`（同 `recent5`）。可通过 `--context-strategy` 指定 `full`、`budget`、`dialogue_only`、`tool_decay` 或 `cache_friendly`：
+
+```bash
+# 省 Token 模式：折叠历史工具输出，当轮仅保留最新 2 条完整输出
+./scripts/run-harness --config examples/config/deepseek.json \
+  --context-strategy tool_decay --chat
+
+# 前缀缓存友好模式：固定前缀与工具顺序、动态层下沉、Append-Only + 水位线归档
+./scripts/run-harness --config examples/config/deepseek.json \
+  --context-strategy cache_friendly --chat
+```
+
+在聊天中可随时使用 `/context list` 查看全部内置策略、`/context mode cache_friendly` 实时切换策略，或用 `/context compact` 手动触发一次冻结归档。
+
+## 启用长期记忆
+
+结构化长期记忆默认以 Markdown 真源保存在工作区的 `.harness/memory/` 目录（SQLite 向量缓存可随时删库重建）：
+
+```bash
+./scripts/run-harness --config examples/config/ollama.json \
+  --use-memory --memory-tools --memory-auto-extract --chat
+```
+
+- `--use-memory`：按当前输入混合检索相关长期记忆并作为参考资料注入上下文（可叠加 `--use-global-memory` 检索全局记忆）。
+- `--memory-tools`：向 Agent 暴露受控的 `memory_search` 与 `memory_propose` 工具。
+- `--memory-auto-extract`：每轮回复后自动抽取候选记忆写入 `pending/` 待确认池。
+
+聊天中可使用 `/memory list`、`/memory pending`、`/memory confirm <id>`、`/memory search <关键词>`、`/memory reindex` 等子命令在线管理记忆。
+
